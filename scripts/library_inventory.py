@@ -45,6 +45,7 @@ DEFAULT_EPISODE_CACHE_TTL = 24 * 60 * 60
 MAX_WORKERS = 4
 DEFAULT_MAX_RUNTIME_SECONDS = 1800
 DEFAULT_MAX_ATTEMPTS = 3
+COLLECTIONS_FALLBACK_SECONDS = 24 * 3600
 DEFAULT_RETRY_BACKOFF_SECONDS = 0.5
 DEFAULT_PROGRESS_INTERVAL_SECONDS = 15
 DEFAULT_DIRECTORY_MAX_ATTEMPTS = 3
@@ -1557,6 +1558,36 @@ def load_episode_cache(path: Path) -> Tuple[dict, Optional[str]]:
         return _new_cache(), "episode cache could not be read; refetching metadata: {}".format(exc)
 
 
+def _remember_collections(cache: dict, username: str, rows: Sequence[dict], fetched_at: str) -> None:
+    """Keep what a scan needs from a successful read, for when Bangumi cannot be reached."""
+    cache["collections"] = {"username": username, "fetched_at": fetched_at, "data": [
+        {"subject_id": row["subject_id"], "collection_type": row["collection_type"],
+         "subject": {key: (row.get("subject") or {}).get(key) for key in ("id", "name", "name_cn")}}
+        for row in rows]}
+
+
+def _collections_or_last_known(client: BangumiClient, cache: dict, username: str,
+                               now: Optional[dt.datetime] = None) -> Tuple[List[dict], Optional[dict]]:
+    """Read the collections, or use the last ones while Bangumi is out of reach.
+
+    Files can still be sorted and get playback files then. New downloads read
+    Bangumi themselves, so they wait. A refused token is not an outage.
+    """
+    try:
+        return client.collections(), None
+    except InventoryError as exc:
+        status = exc.issue.get("http_status")
+        if exc.issue.get("code") != "http_error" or (status is not None and status < 500):
+            raise
+        saved = cache.get("collections")
+        if not isinstance(saved, dict) or saved.get("username") != username or not isinstance(saved.get("data"), list):
+            raise
+        age = age_seconds(saved.get("fetched_at"), now=now)
+        if not saved["data"] or age is None or age > COLLECTIONS_FALLBACK_SECONDS:
+            raise
+        return [dict(row) for row in saved["data"]], saved
+
+
 def _cached_episodes(cache: dict, subject_id: str, ttl_seconds: int,
                      now: Optional[dt.datetime] = None) -> Optional[dict]:
     item = cache.get("episodes", {}).get(subject_id)
@@ -2016,15 +2047,20 @@ def run_inventory(config_path: Path, output_path: Optional[Path] = None, cache_p
                                  else cfg["alist"]["api_base"] + "/api/fs/list"),
                       "refresh": True, "kind": cloud_source},
         }
-        subjects = client.collections()
+        subjects, last_known = _collections_or_last_known(client, cache_data, cfg["bangumi"]["username"], now=now)
         progress.publish(status="running", phase="bangumi_episodes", root=cfg["alist"]["root"],
                          directories_discovered=0, directories_started=0, directories_completed=0,
                          directories_succeeded=0, directories_failed=0, directories_pending=0,
                          files_seen=0, active_paths=[], errors=[])
-        source_timestamps["bangumi_collections"]["completed_at"] = timestamp()
+        source_timestamps["bangumi_collections"]["completed_at"] = (
+            last_known["fetched_at"] if last_known else timestamp())
+        if not last_known:
+            _remember_collections(cache_data, cfg["bangumi"]["username"], subjects, timestamp())
         source_timestamps["bangumi_episodes"]["started_at"] = timestamp()
         ep_by_subject, updated_cache, ep_errors = fetch_episode_metadata(
-            subjects, client, cache_data, cfg["cache"]["ttl_seconds"],
+            subjects, client, cache_data,
+            # Asking for hundreds of shows again would only wait for hundreds of timeouts.
+            float("inf") if last_known else cfg["cache"]["ttl_seconds"],
             workers=workers or cfg["alist"]["max_workers"], now=now,
         )
         source_timestamps["bangumi_episodes"]["completed_at"] = timestamp()
@@ -2072,6 +2108,10 @@ def run_inventory(config_path: Path, output_path: Optional[Path] = None, cache_p
         warnings = list(report.get("warnings", []))
         if cache_warning:
             warnings.append({"stage": "cache", "code": "cache_refetched", "message": cache_warning})
+        if last_known:
+            warnings.append({"stage": "bangumi_collections", "code": "collections_from_last_run",
+                             "message": "Bangumi is out of reach; used the collections read at {}".format(
+                                 last_known["fetched_at"])})
         if cache_write_warning:
             warnings.append({"stage": "cache", "code": "cache_write_failed", "message": cache_write_warning})
         if warnings:

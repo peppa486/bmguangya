@@ -438,6 +438,46 @@ class InventoryResilienceTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(self.show(payload)["missing_eps"], ["EP01"])
 
+    def outage(self, *, status=None):
+        fake = inv_base.FakeBangumi([], {})
+        asked = []
+
+        def down(*args):
+            asked.append(args)
+            raise inv.InventoryError("Read timed out", stage="bangumi_collections", code="http_error",
+                                     details={"http_status": status} if status else None)
+        fake.collections = fake.episodes = down
+        return fake, asked
+
+    def saved_collections(self, **changes):
+        return {"collections": {"username": "u", "fetched_at": iso(hours=2),
+                                "data": [inv_base.standard_subject("9", "已下架的番")], **changes},
+                "episodes": {"9": {"fetched_at": iso(days=9), "data": [
+                    {"id": 91, "sort": 1, "ep": 1, "type": 0, "airdate": "2020-01-01"}]}}}
+
+    def test_bangumi_outage_uses_the_last_collections_without_asking_for_every_show(self):
+        fake, asked = self.outage()
+        code, payload = self.run_with(fake, cache=self.saved_collections())
+        self.assertEqual(code, 0)
+        self.assertEqual(self.show(payload)["missing_eps"], ["EP01"])
+        self.assertEqual(len(asked), 1)
+        self.assertIn("collections_from_last_run", {row["code"] for row in payload["warnings"]})
+
+    def test_old_foreign_or_missing_collections_are_not_used(self):
+        for cache in (self.saved_collections(fetched_at=iso(hours=25)), self.saved_collections(username="x"),
+                      self.saved_collections(data=[]), None):
+            self.assertEqual(self.run_with(self.outage()[0], cache=cache)[0], 2)
+
+    def test_a_refused_token_is_never_hidden_by_the_last_collections(self):
+        self.assertEqual(self.run_with(self.outage(status=401)[0], cache=self.saved_collections())[0], 2)
+
+    def test_a_successful_scan_saves_the_collections(self):
+        cache = {}
+        inv._remember_collections(cache, "u", [{**inv_base.standard_subject("9", "旧番"), "comment": "private"}], iso(hours=0))
+        rows, saved = inv._collections_or_last_known(self.outage()[0], cache, "u")
+        self.assertEqual(rows, [inv_base.standard_subject("9", "旧番")])
+        self.assertIsNotNone(saved)
+
     def test_http_status_is_kept_on_the_error(self):
         with self.assertRaises(inv.InventoryError) as caught:
             inv._json_response(CloudApiTests.Response(status=404), stage="bangumi_episodes", url="u")

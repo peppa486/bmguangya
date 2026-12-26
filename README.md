@@ -86,6 +86,8 @@ macOS 和 Linux 用 `sh start.sh --host 0.0.0.0`。要从外网访问，请放�
 
 **种子提示“已经提交过”**：自动运行不会重复下载同一个种子。文件删掉后想重新下，打开这部番自己选一次资源。
 
+**提示“Bangumi 暂时连不上”**：等它恢复就好。这期间已有的文件照常整理和更新播放文件（用一天内最后一次读到的收藏），只是不下载新的。
+
 **某部番一直没下载**：先看“待处理”。没有的话，打开这部番点“选资源”，看看有没有符合偏好的。默认只要简体字幕，可以在设置里改。
 
 **忘了访问密码**：先停止程序，运行 `start.bat --reset-password`（macOS 和 Linux 用 `sh start.sh --reset-password`），再重新启动。Docker 用 `docker compose stop`，再运行 `docker compose run --rm bmguangya python bmguangya.py --reset-password`。
