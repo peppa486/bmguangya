@@ -133,7 +133,7 @@ def write_progress(status: str, current: int = 0, total: int = 0,
                    submitted: int = 0, max_tasks: int = 0,
                    current_show: str = "", extra: Optional[dict] = None,
                    *, enabled: bool = True, progress_path: Optional[str] = None) -> None:
-    """Write live sync progress for the monitor dashboard to poll."""
+    """Write live sync progress for the web page to show."""
     if not enabled:
         return
     payload = {

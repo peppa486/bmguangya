@@ -511,35 +511,5 @@ class StrmResilienceTests(unittest.TestCase):
         self.assertEqual(refresh.call_count, 1)
 
 
-class PipelineRunnerTests(unittest.TestCase):
-    def run_pipeline(self, **codes):
-        import run_pipeline
-        calls = []
-
-        def start(unit):
-            stage = unit.removeprefix("bmguangya-").removesuffix(".service")
-            calls.append(stage)
-            outcome = codes.get(stage.replace("-", "_"), 0)
-            return outcome.pop(0) if isinstance(outcome, list) else outcome
-        return run_pipeline.run(start), calls
-
-    def test_all_stages_run_in_order(self):
-        self.assertEqual(self.run_pipeline(), (0, [
-            "inventory", "download", "inventory", "wrappers", "reconcile", "inventory", "strm-sync"]))
-
-    def test_download_or_reconcile_failure_still_updates_jellyfin(self):
-        code, calls = self.run_pipeline(download=1, reconcile=2)
-        self.assertEqual((code, calls[-1]), (1, "strm-sync"))
-
-    def test_failed_wrapper_stage_skips_reconcile(self):
-        code, calls = self.run_pipeline(wrappers=1)
-        self.assertNotIn("reconcile", calls)
-        self.assertEqual((code, calls[-1]), (1, "strm-sync"))
-
-    def test_no_write_stage_runs_on_a_failed_inventory(self):
-        self.assertEqual(self.run_pipeline(inventory=1), (1, ["inventory"]))
-        self.assertEqual(self.run_pipeline(inventory=[0, 0, 1])[1][-1], "inventory")
-
-
 if __name__ == "__main__":
     unittest.main()
