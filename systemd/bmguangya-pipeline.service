@@ -1,0 +1,33 @@
+[Unit]
+Description=Run one locked Bangumi, GuangYa, cloud reconcile, and Jellyfin sync cycle
+Requires=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/bmguangya/config.json
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0027
+StateDirectory=bmguangya
+StateDirectoryMode=0750
+WorkingDirectory=/opt/bmguangya
+ExecStart=/usr/bin/flock --exclusive --nonblock --conflict-exit-code 75 /var/lib/bmguangya/pipeline.lock /opt/bmguangya/.venv/bin/python /opt/bmguangya/scripts/run_pipeline.py
+# 75: the previous cycle is still running, which is not a failure.
+SuccessExitStatus=75
+TimeoutStartSec=450min
+KillMode=mixed
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/var/lib/bmguangya
+ReadOnlyPaths=/etc/bmguangya/config.json
+
+[Install]
+WantedBy=multi-user.target

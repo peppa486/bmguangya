@@ -1,0 +1,17 @@
+services:
+  bmguangya:
+    build: .
+    container_name: bmguangya
+    restart: unless-stopped
+    ports:
+      - "9988:9988"
+    environment:
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data:/data
+      # 接入 Jellyfin 时，把左边换成 Jellyfin 媒体库所在的文件夹，
+      # 然后在设置里把“媒体库目录”填成 /media
+      - ./media:/media
+    extra_hosts:
+      # 让容器能访问这台机器上的 AList
+      - "host.docker.internal:host-gateway"

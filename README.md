@@ -1,181 +1,123 @@
-# Bangumi → Mikan → GuangYa 自动化离线下载流水线
+# bmguangya
 
-全自动追番流水线：以 [Bangumi](https://bgm.tv/) 收藏为源头，自动从 [Mikan Project](https://mikanani.me/) 匹配种子，直接提交到 [光鸭云盘](https://www.guangyapan.com/) 离线下载，完成后即可在光鸭直接观看或挂载到播放器。
+在 Bangumi 标记想看或在看的番，它会自动去 Mikan 找资源，离线下载到光鸭云盘，再整理成整齐的文件夹。需要的话，还能直接在 Jellyfin 里播放。
 
-## 核心特性
+所有操作都在网页里完成，电脑和手机都能用。
 
-- 📺 **以 Bangumi 为主数据源** — 直接读取你的「想看 / 在看 / 看过」收藏状态，无需额外维护列表
-- 🔍 **自动 Mikan 匹配** — 对每部番自动搜索 Mikan，拉取 RSS 解析种子
-- 🎯 **智能选种过滤** — 按字幕组优先级偏好、简体/繁体过滤、分辨率偏好自动选择最优版本
-- ✂️ **单集去重** — 每一集只保留一个最优版本，避免同一集下载多个不同字幕组/分辨率版本；若同集存在 `v2/v3`，优先选择最高修正版，不下载旧版
-- ⏫ **收藏状态优先级** — `download_collection_types` 的顺序会决定配额消耗顺序，例如 `[3, 1, 2]` 表示先下载「在看」，额度有剩再下载「想看 / 看过」
-- 🧹 **干净命名** — 按 Bangumi 原名整理目录结构，文件名只保留纯集号 (`01.mkv`, `02.mp4`)，去除发布组噪音
-- 📁 **按收藏状态分类** — `想看/` `在看/` `看过/` 自动分类，Bangumi 状态变更时自动移动目录
-- 🗑️ **删除联动** — Bangumi 删除条目时自动删除 GuangYa 对应目录
-- 📊 **状态持久化** — 避免重复提交，支持增量同步
-- 🔄 **配额感知** — 识别光鸭每日配额耗尽错误并自动停止提交
+![总览页](docs/overview.jpg)
 
-## 目录结构
+## 准备
 
-```
-bangumi-mikan-guangya-automation/
-├── config/                # 配置示例
-│   ├── bangumi-sync.example.json      # qBittorrent 版配置模板
-│   └── bangumi-guangya.example.json   # GuangYa 离线版配置模板
-├── scripts/
-│   ├── bangumi_mikan_qb_sync.py       # 基础版：Bangumi → Mikan → qBittorrent
-│   ├── bangumi_cloud_download.py      # 离线版：Bangumi → Mikan → GuangYa （本项目主力）
-│   └── check_new_completed.py         # 检查最近完成的下载，可用于通知推送
-├── tests/
-│   └── test_bangumi_cloud_download.py # 单元测试（核心逻辑）
-├── systemd/
-│   └── bangumi-mikan-sync.service     # systemd 服务示例
-└── README.md
-```
+- 一个 [Bangumi](https://bgm.tv) 账号
+- 一个装好的 AList，并在里面添加了光鸭云盘
+- 想在 Jellyfin 里播放的话，把本程序装在 Jellyfin 所在的机器上，它要往媒体库里写播放文件
 
-## 推荐命名格式
+## 安装
 
-本项目使用以下目录结构，契合直接从 GuangYa 挂载播放的需求：
+**Windows**：安装 [Python](https://www.python.org/downloads/) 3.11 或更新的版本，[下载本项目](https://github.com/peppa486/bmguangya/archive/refs/heads/master.zip)并解压，双击 `start.bat`。
 
-```
-Anime/
-├── 想看/
-│   └── 葬送的芙莉莲/
-│       ├── 01.mkv
-│       ├── 02.mkv
-│       └── 01.ass
-├── 在看/
-│   └── 药屋少女的呢喃 第2期/
-│       ├── 01.mkv
-│       └── ...
-└── 看过/
-    └── 孤独摇滚！/
-        ├── 01.mkv
-        └── ...
-```
+**macOS 和 Linux**：下载后在文件夹里运行 `sh start.sh`。
 
-- 一级目录：Bangumi 收藏状态分类
-- 二级目录：直接使用 Bangumi 显示名（天然区分季/部/Part）
-- 文件名：纯集数，保留原扩展名 → `01.mkv`, `02.mp4`
-- 特殊集：`SP01.mkv`, `OVA01.mkv`, `OAD01.mkv`, `NCOP.mkv`, `NCED.mkv`
-- 合集 / 全集 / 全季 / batch / pack / `01-12` 这类资源默认拒绝，避免产生重复剧集或不可控打包文件
-- 选种版本号（例如 `05v2`）只用于选择资源；落盘仍命名为 `05.mkv`，不把 `v2` 写进文件名
-
-## 快速开始
-
-### 1. 前置依赖
-
-- Python 3.8+
-- requests
-- 你的 GuangYa 账号（需要 access_token / refresh_token，可从 [guangyaclient](https://github.com/DDSRem-Dev/guangyaclient) 获取获取方式）
-- GuangYa 客户端代码放在 `/opt/guangya-webdav/`（本脚本依赖其 `GuangYaClient`）
-
-### 2. 克隆项目
+**NAS 和服务器（Docker）**：
 
 ```bash
 git clone https://github.com/peppa486/bmguangya.git
 cd bmguangya
+docker compose up -d --build
 ```
 
-### 3. 复制并编辑配置
+然后打开 `http://服务器地址:9988`。第一次要输入安装码，用 `docker compose logs` 查看。
+
+## 第一次使用
+
+打开网页后会带你走三步：
+
+1. 填 Bangumi 令牌，网页里有获取链接。
+2. 填 AList 地址和管理员令牌，选番剧文件夹。
+3. 选要自动下载哪些收藏。
+
+完成后会先预览一次，列出准备下载什么。预览不会改动云盘。确认没问题，再点“就按这个下载”，或打开自动下载。
+
+## 全自动
+
+在“设置”里把运行方式改成自动，之后每隔一段时间（默认一小时）会依次：
+
+1. 扫描云盘，算出每部番缺哪几集。
+2. 去 Mikan 找资源，离线下载到光鸭。
+3. 把文件改名归位。番剧在 Bangumi 上换了收藏状态，文件夹也会跟着移动。
+4. 更新 Jellyfin 的播放文件并刷新媒体库（需要先在设置里接入 Jellyfin）。
+
+同一个账号只在一台机器上运行，两边同时跑会互相干扰。
+
+## 日常使用
+
+| 页面 | 能做什么 |
+| --- | --- |
+| 总览 | 看进度，开始或停止运行 |
+| 番剧 | 看每部番缺哪几集，补缺集，自己挑资源，或设为不再下载。老番在 Mikan 没有条目时，可以直接搜整个 Mikan |
+| 待处理 | 程序拿不准的事，比如片名对不上、有同名文件夹，点一下就能解决 |
+| 记录 | 下载记录和运行日志 |
+| 设置 | 运行间隔、字幕组和画质偏好、账号、Jellyfin、访问密码 |
+
+关掉网页不影响运行，但程序本身要一直开着。
+
+## 用手机访问
+
+Docker 方式直接用手机打开服务器地址。其他方式先在“设置”里设好访问密码，再加上参数启动：
 
 ```bash
-cp config/bangumi-guangya.example.json config/bangumi-sync.json
-# 编辑填入你的 Bangumi 用户名、access_token 等信息
-nano config/bangumi-sync.json
+start.bat --host 0.0.0.0
 ```
 
-配置项说明：
+macOS 和 Linux 用 `sh start.sh --host 0.0.0.0`。要从外网访问，请放在 HTTPS 反向代理后面。
 
-| 配置项 | 说明 |
-|--------|------|
-| `dry_run` | `true` 为试运行，不真实提交任务；测试没问题后改 `false` |
-| `tracked_collection_types` | 跟踪哪些 Bangumi 收藏类型，默认 `[1, 2, 3]` = 想看/看过/在看 |
-| `download_collection_types` | 对哪些类型执行下载，并按顺序消耗配额；推荐 `[3, 1, 2]` = 优先「在看」，然后「想看」，最后「看过」 |
-| `max_new_cloud_tasks_per_run` | 单次运行最多提交多少新任务，`0` 表示不限；示例配置为 `200`，不要超过光鸭实际日配额 |
-| `bangumi.username` | 你的 Bangumi 用户名 |
-| `bangumi.access_token` | 你的 Bangumi 开发者 access_token |
-| `filters.preferred_subgroups` | 字幕组优先级排序，排在前面优先选 |
-| `filters.exclude_keywords` | 排除关键词，默认排除繁体/BIG5/粤语/外挂 |
-| `guangya.root_dir` | GuangYa 根目录名称，默认 `Anime` |
+## 它会怎么动你的云盘
 
-### 4. 试运行（dry-run）
+- 不删除文件，也不覆盖已有文件。
+- 会把视频改成 `EP01`、`EP02` 这样的名字，并按收藏状态移动番剧文件夹。可以在设置里关掉。
+- 拿不准的文件不动，放进“待处理”等你决定。比如文件名里写着别的标题，又不是本程序下载的，就保留原名，免得把放错的文件改得看不出来。
+- 网络中断时，先核对上次的操作有没有成功，不会重复提交。
+
+## 常见问题
+
+**连不上 AList**：填的地址要能从运行程序的机器打开。Docker 里访问同一台机器上的 AList，用 `http://host.docker.internal:5244`，不要用 `localhost`。
+
+**提示光鸭“操作过于频繁”**：程序已经放慢了请求，遇到时会自己等一会儿再试。还是出现的话，看看有没有别的程序在用同一个光鸭账号。
+
+**种子提示“已经提交过”**：自动运行不会重复下载同一个种子。文件删掉后想重新下，打开这部番自己选一次资源。
+
+**某部番一直没下载**：先看“待处理”。没有的话，打开这部番点“选资源”，看看有没有符合偏好的。默认只要简体字幕，可以在设置里改。
+
+**忘了访问密码**：先停止程序，运行 `start.bat --reset-password`（macOS 和 Linux 用 `sh start.sh --reset-password`），再重新启动。Docker 用 `docker compose stop`，再运行 `docker compose run --rm bmguangya python bmguangya.py --reset-password`。
+
+**从旧的 systemd 版本升级**：先停掉旧的定时器和监控页，再用原来的配置启动，下载记录会保留：
 
 ```bash
-# 用系统 Python 即可跑通 dry-run，不需要 GuangYa 依赖
-python scripts/bangumi_cloud_download.py --config config/bangumi-sync.json --dry-run
+sudo systemctl disable --now bmguangya-pipeline.timer bmguangya-monitor.service
+sudo .venv/bin/python bmguangya.py --no-browser --config /etc/bmguangya/config.json --data /var/lib/bmguangya-web
 ```
 
-查看输出统计，确认匹配和选种逻辑符合预期。
-
-### 5. 真实运行
-
-确保 `dry_run` 已经改成 `false`，然后：
+**在 Linux 上开机自动运行**：把项目放在 `/opt/bmguangya` 并装好 `.venv`，再安装 [systemd/bmguangya.service](systemd/bmguangya.service)。从旧版本升级的，在里面加上同样的 `--config`。
 
 ```bash
-# 需要用 GuangYa 客户端虚拟环境的 Python 来运行
-/opt/guangya-webdav/venv/bin/python scripts/bangumi_cloud_download.py --config config/bangumi-sync.json
-```
-
-### 6. 定时同步
-
-推荐用 systemd timer 或 cron 定时同步。若使用光鸭每日离线添加配额，建议每天北京时间 00:10 以后运行一次，让配额按自然日重置后继续上次 state 进度：
-
-```bash
-sudo cp systemd/bangumi-mikan-sync.service /etc/systemd/system/
-sudo cp systemd/bangumi-mikan-sync.timer /etc/systemd/system/
-sudo timedatectl set-timezone Asia/Shanghai
+sudo cp systemd/bmguangya.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now bangumi-mikan-sync.timer
-systemctl list-timers --all bangumi-mikan-sync.timer --no-pager
+sudo systemctl enable --now bmguangya
 ```
 
-cron 示例：
+## 数据和隐私
 
-```cron
-# 示例：每天 00:10 同步一次（请确保系统时区为 Asia/Shanghai）
-10 0 * * * /opt/guangya-webdav/venv/bin/python /path/to/bangumi-mikan-guangya-automation/scripts/bangumi_cloud_download.py --config /path/to/config/bangumi-sync.json >> /path/to/state/sync.log 2>&1
+令牌、密码和记录都存在本机的 `data` 文件夹里，不会进入 Git。不要把这个文件夹发给别人。
+
+## 开发
+
+```bash
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests
 ```
 
-## 默认字幕组优先级
+不用真实账号也能试界面：先运行 `python tests/fake_services.py`，再另开一个窗口运行 `python bmguangya.py --data work/demo`。
 
-项目内置符合中文用户习惯的字幕组优先级：
+各阶段的处理规则和命令行用法见 [docs/advanced.md](docs/advanced.md)。
 
-```json
-[
-  "喵萌奶茶屋&LoliHouse", "喵萌奶茶屋", "LoliHouse", "千夏字幕组",
-  "桜都字幕组", "SweetSub", "澄空学园&动漫国字幕组", "雪飘工作室",
-  "豌豆字幕组", "幻樱字幕组", "风之圣殿字幕组", "北宇治字幕组",
-  "悠哈璃羽字幕社", "霜庭云花Sub", "绿茶字幕组", "ANi",
-  "Nekomoe kissaten", "Lilith-Raws", "Skymoon-Raws"
-]
-```
-
-优先 1080p，排除繁体资源。可在配置中修改。
-
-## 鸣谢
-
-本项目站在巨人的肩膀上，感谢以下项目和作者：
-
-- [DDSRem-Dev/guangyaclient](https://github.com/DDSRem-Dev/guangyaclient) — GuangYa API 客户端实现，为光鸭接口调用提供了基础
-- [ShukeBta/Guangyadisk](https://github.com/ShukeBta/Guangyadisk) — 另一个光鸭云盘 WebDAV 项目，提供了接口参考
-- [Bangumi](https://bgm.tv/) — 提供开放 API 和专业的动画条目数据库
-- [Mikan Project](https://mikanani.me/) — 提供开放的番剧 RSS 种子搜索服务
-
-感谢所有开源社区的贡献者！
-
-## 关于光鸭配额
-
-光鸭云盘每日离线添加任务有配额限制，不同会员等级额度不同。示例配置用 `max_new_cloud_tasks_per_run: 200` 作为保守值；如果你的账号日配额更高，可以自行调大，但建议不要超过实际日配额。
-
-本脚本检测到配额用尽（错误码 `354`）后会立即停止提交，等待次日自然日恢复后继续。注意：删除光鸭云盘文件或删除云添加任务通常**不会返还当天已消耗的云添加次数**。
-
-`scripts/generate_guangya_plan_cache.py` 只运行 dry-run 生成计划缓存，输出字段为 `planned_count`，不代表真实提交数。真实提交请看主脚本输出中的 `dry_run=false` 和 `submitted_count`，或 state 中的 `cloud_tasks`。
-
-## 许可证
-
-MIT License
-
-## 相关项目
-
-如果你需要本地下载后整理再同步到 Google Drive，可以参考原始的 [Bangumi → Mikan → qBittorrent → Jellyfin → GDrive](https://github.com/...) 完整链路。
+[MIT License](LICENSE)

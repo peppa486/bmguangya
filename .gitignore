@@ -1,6 +1,7 @@
 # 配置文件（包含敏感信息）
 config/*.json
 !config/*.example.json
+!config/runtime.example.json
 
 # 状态文件和日志
 state/
@@ -14,6 +15,8 @@ __pycache__/
 *.pyo
 .pytest_cache/
 
+.venv/
+
 # IDE
 .vscode/
 .idea/
@@ -24,3 +27,10 @@ __pycache__/
 # 临时文件
 *.tmp
 *.bak
+
+# Local development and verification artifacts
+/work/
+
+# Web UI data: settings, tokens and state
+/data/
+/media/

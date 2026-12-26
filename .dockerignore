@@ -1,0 +1,6 @@
+*
+!requirements.txt
+!bmguangya.py
+!scripts
+!webui
+**/__pycache__

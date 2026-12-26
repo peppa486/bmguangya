@@ -1,0 +1,20 @@
+[Unit]
+Description=bmguangya web UI and scheduler
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/bmguangya
+ExecStart=/opt/bmguangya/.venv/bin/python /opt/bmguangya/bmguangya.py --no-browser --data /var/lib/bmguangya-web
+StateDirectory=bmguangya-web
+StateDirectoryMode=0700
+# Jellyfin often runs as another user and has to read the playback files.
+UMask=0022
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
