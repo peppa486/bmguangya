@@ -62,6 +62,9 @@ def explain_failure(stage: str, summary: dict) -> str:
         first.get("http_status"), summary.get("error"),
         summary.get("code"), summary.get("status"), summary.get("error_type")) if part)
     where = str(first.get("stage") or "")
+    if stage == "jellyfin" and "Jellyfin library refresh" in message:
+        return ("播放文件已更新，但 Jellyfin 不接受登录凭据，去设置里填一个新的 API 密钥"
+                if re.search(r"HTTP 40[13]", message) else "播放文件已更新，但通知 Jellyfin 失败，检查地址和密钥")
     if first.get("source_error_code") in (401, 117) or "GuangYa authentication failed" in message:
         return GUANGYA_LOGIN      # AList was asked for a new login and had none
     if first.get("source_error_code") == 127:

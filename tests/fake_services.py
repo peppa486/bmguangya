@@ -316,7 +316,8 @@ def make_handler(world: World) -> type[BaseHTTPRequestHandler]:
             self.reply(f"torrent:{title}:end".encode(), kind="application/x-bittorrent")
 
         def jellyfin(self, path: str, _query: dict, _raw: bytes) -> None:
-            if self.headers.get("X-Emby-Token") != JELLYFIN_TOKEN:
+            # Like Jellyfin 12, which ignores X-Emby-Token.
+            if self.headers.get("Authorization") != f'MediaBrowser Token="{JELLYFIN_TOKEN}"':
                 self.reply({}, 401)
                 return
             world.refreshes += path == "/Library/Refresh"

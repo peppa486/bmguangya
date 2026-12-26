@@ -302,7 +302,9 @@ def _native_parent_listing(raw_config: dict[str, Any], cfg: dict[str, Any], pare
 
 def _webdav_url(cfg: dict[str, Any], source_relative_path: str) -> str:
     parts = sync.clean_relative_path(source_relative_path, field="subtitle source")
-    base = urllib.parse.urlsplit(cfg["public_url"])
+    # The address used for every other AList call; a public one may ask for a browser check.
+    direct = str((cfg.get("alist") or {}).get("api_base") or "").strip()
+    base = urllib.parse.urlsplit(direct if direct.startswith(("http://", "https://")) else cfg["public_url"])
     route_parts = (cfg["stream_mount"], *cfg["root_suffix"], *parts)
     route = "/dav/" + "/".join(urllib.parse.quote(part, safe="") for part in route_parts)
     return urllib.parse.urlunsplit((base.scheme, base.netloc, route, "", ""))

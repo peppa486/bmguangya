@@ -130,7 +130,7 @@ def jellyfin(values: dict) -> dict:
     if not cfg["base_url"] or not cfg["token"]:
         raise SettingsError("先填 Jellyfin 地址和 API 密钥")
     info = _json("Jellyfin", _call("Jellyfin", "GET", cfg["base_url"] + "/System/Info",
-                                   headers={"X-Emby-Token": cfg["token"]}))
+                                   headers={"Authorization": f'MediaBrowser Token="{cfg["token"]}"'}))
     return {"name": info.get("ServerName") or "Jellyfin", "version": info.get("Version")}
 
 

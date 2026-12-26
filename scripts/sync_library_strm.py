@@ -1184,7 +1184,8 @@ def refresh_jellyfin(config_data: dict[str, Any]) -> dict[str, Any]:
     try:
         response = requests.post(
             url,
-            headers={"X-Emby-Token": token, "Accept": "application/json"},
+            # Jellyfin 12 refuses the old X-Emby-Token header unless legacy authorization is on.
+            headers={"Authorization": 'MediaBrowser Token="{}"'.format(token), "Accept": "application/json"},
             timeout=config_data["network_timeout"],
         )
     except requests.RequestException as exc:

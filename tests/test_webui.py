@@ -223,6 +223,12 @@ class DriveErrorTests(WebCase):
                                "message": "AList list business code was not 200: 500 refresh token failed"}]}
         self.assertEqual(runner_module.explain_failure("organize", summary), connect.GUANGYA_LOGIN)
 
+    def test_a_refused_jellyfin_refresh_is_not_blamed_on_alist(self):
+        text = runner_module.explain_failure("jellyfin", {
+            "status": "error", "error": "Jellyfin library refresh POST returned HTTP 401"})
+        self.assertIn("Jellyfin", text)
+        self.assertNotIn("AList", text)
+
 
 class AccessTests(WebCase):
     REMOTE = {"Host": "bmg.example.com"}

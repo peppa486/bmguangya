@@ -303,6 +303,15 @@ class SubtitleSidecarTests(unittest.TestCase):
                 (root / "media/在看/Foo/EP01.zh.scjp.ass").read_bytes(), payload,
             )
 
+    def test_subtitles_come_straight_from_alist_when_its_own_address_is_known(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = raw_config(Path(tmp))
+            public = sidecars._webdav_url(sync.validate_config(raw), "看过/番/EP01.ass")
+            raw["alist"]["api_base"] = "http://127.0.0.1:5244"
+            direct = sidecars._webdav_url(sync.validate_config(raw), "看过/番/EP01.ass")
+        self.assertTrue(public.startswith("https://alist.example.test/dav/"))
+        self.assertEqual(direct, public.replace("https://alist.example.test", "http://127.0.0.1:5244"))
+
     def test_redirect_to_cdn_drops_credentials_but_accepts_verified_body(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
