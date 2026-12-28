@@ -4,7 +4,7 @@ const TYPES = [[3, "在看"], [1, "想看"], [2, "看过"]];
 const KINDS = { scheduled: "定时运行", auto: "手动运行", preview: "预览", scan: "扫描云盘", show: "下载单部番" };
 const STATES = { present: "已有", downloading: "下载中", missing: "缺", upcoming: "未播出", unknown: "未知" };
 const RUN_STATUS = { done: ["完成", "good"], failed: ["有问题", "bad"], stopped: ["已停止", ""], running: ["进行中", "info"] };
-const TASK_TONE = { completed: "good", failed: "bad", rejected: "bad", file_missing: "bad", quota_rejected: "warn" };
+const TASK_TONE = { completed: "good", failed: "bad", rejected: "bad", file_missing: "bad", quota_rejected: "warn", stalled: "warn" };
 const ICONS = {
   home: "M3 11l9-8 9 8M5 9.5V21h5v-6h4v6h5V9.5", library: "M4 4h6v7H4zM14 4h6v7h-6zM4 14h6v6H4zM14 14h6v6h-6z",
   todo: "M9 11l3 3 8-8M20 12v7a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h9",
@@ -362,7 +362,7 @@ function taskList(rows, withShow = true) {
 }
 
 // Shows what the Mikan entry has. Without an entry, or on request, it searches
-// all of Mikan: many older shows have releases there but no entry.
+// all release sites: many older shows have releases there but no entry.
 async function releasesDialog(show, query = show.mikan ? "" : show.name) {
   let data = { releases: [] };
   let searched = "";
@@ -371,7 +371,7 @@ async function releasesDialog(show, query = show.mikan ? "" : show.name) {
     await startDownload(show.id, [...picked], `开始下载 ${picked.size} 个资源`, searched);
   }, "primary");
   const input = h("input", { type: "search", class: "search grow", value: query || show.name, "aria-label": "搜索词" });
-  const search = button("搜整个 Mikan", async () => load(input.value.trim()));
+  const search = button("搜全部资源站", async () => load(input.value.trim()));
   const back = show.mikan ? button("回到它的条目", async () => load(""), "plain") : null;
   const note = h("p", { class: "soft" });
   input.addEventListener("keydown", (event) => event.key === "Enter" && !event.isComposing && search.click());
@@ -381,8 +381,8 @@ async function releasesDialog(show, query = show.mikan ? "" : show.name) {
     picked.clear();
     go.disabled = true;
     if (back) back.hidden = !text;
-    note.textContent = !text ? "这是它的 Mikan 条目里的资源。没有想要的，可以搜整个 Mikan。"
-      : "搜索结果可能混有剧场版或别的季，选之前看清标题。" + (data.releases.length >= 100 ? "Mikan 最多给 100 条，没找到就加上字幕组或集数再搜，例如“番名 01-24”。" : "");
+    note.textContent = !text ? "这是它的 Mikan 条目里的资源。没有想要的，可以搜全部资源站。"
+      : "“第二季”“第2季”这类写法会自动都搜一遍。结果可能混有剧场版或别的番，选之前看清标题。";
     draw();
   }
   const list = h("div");
@@ -395,8 +395,8 @@ async function releasesDialog(show, query = show.mikan ? "" : show.name) {
         go.disabled = !picked.size;
       } }),
       h("span", { class: "grow tight" }, h("span", { class: "wrap" }, row.title), h("span", { class: "row small" },
-        h("strong", {}, epText(row.episodes) || "集数不明"), row.batch ? tag("合集") : null, row.format ? tag(row.format, "warn") : null, row.needed ? null : h("span", { class: "soft" }, row.episodes.length ? "不缺这集" : "看不出是第几集，不能选"), row.recommended ? tag("符合偏好", "good") : null, row.used ? tag(row.used, "info") : null))))
-      : [h("p", { class: "empty" }, data.releases.length ? "没有缺集的资源，可以显示全部看看" : searched ? "没搜到，换个短一点的名字或日文名试试" : "Mikan 上还没有资源")]));
+        h("strong", {}, epText(row.episodes) || "集数不明"), row.batch ? tag("合集") : null, row.format ? tag(row.format, "warn") : null, row.season === "unclear" ? tag("没写第几季", "warn") : null, row.site ? h("span", { class: "soft" }, row.site) : null, row.needed ? null : h("span", { class: "soft" }, row.season === "other" ? "是别的季" : row.episodes.length ? "不缺这集" : "看不出是第几集，不能选"), row.recommended ? tag("符合偏好", "good") : row.subtitles ? h("span", { class: "soft" }, row.subtitles) : null, row.used ? tag(row.used, "info") : null))))
+      : [h("p", { class: "empty" }, data.releases.length ? "没有缺集的资源，可以显示全部看看" : searched ? "没搜到，换个短一点的名字或日文名试试" : "它的 Mikan 条目里还没有资源")]));
   }
   await load(query);
   modal("选资源：" + show.name, h("div", { class: "stack" }, h("div", { class: "row" }, input, search, back), note, h("label", { class: "row" }, all, "显示全部，包括已有的集"), list), go);
@@ -601,6 +601,8 @@ async function settingsPage() {
   const sizes = values.filters.prefer_resolutions;
   const resolution = h("select", {}, ["2160p", "1080p", "720p"].map((value) => h("option", { selected: sizes[0] === value }, value)));
   const mikan = text(values.mikan.base_url, { inputmode: "url" });
+  const fallback = toggle(values.subtitle_fallback, "没有简体时用别的字幕", "已播完的番，各站都没有合适的简体资源时，依次用简体外挂、繁体、繁体外挂。外挂字幕会和视频一起下载。");
+  const more = toggle(values.search_more_sites, "Mikan 条目里没有的，再搜其他资源站", "搜动漫花园、ACG.RIP 和整个 Mikan。片名和季度都对得上才会自动下载。");
 
   const bangumi = bangumiForm(values);
   const alist = alistForm(values);
@@ -624,7 +626,7 @@ async function settingsPage() {
     const patch = {
       app: { mode: mode.get(), interval_minutes: Number(interval.value), organize: organize.input.checked, jellyfin: jellyfin.input.checked },
       reconcile: { organize_unassigned: duplicates.input.checked, collapse_verified_duplicate_directories: duplicates.input.checked },
-      download_collection_types: types.get(), max_new_cloud_tasks_per_run: Number(limit.value),
+      search_more_sites: more.input.checked, subtitle_fallback: fallback.input.checked, download_collection_types: types.get(), max_new_cloud_tasks_per_run: Number(limit.value),
       filters: { preferred_subgroups: rows(groups), require_keywords_any: rows(need), exclude_keywords: rows(avoid),
         prefer_resolutions: [resolution.value, ...sizes.filter((value) => value !== resolution.value)] },
       mikan: { base_url: mikan.value }, bangumi: bangumi.get(), alist: alist.get(),
@@ -643,7 +645,7 @@ async function settingsPage() {
   const card = (title, ...children) => h("section", { class: "card" }, h("h2", {}, title), h("div", { class: "stack" }, children));
   const form = h("div", { class: "stack", oninput: () => { bar.hidden = false; }, onchange: () => { bar.hidden = false; } },
     card("运行", mode.box, field("多久运行一次", interval), types.box, field("每次最多下载多少个", limit, "超出的留到下一次"), organize.box, duplicates.box),
-    card("资源偏好", field("优先画质", resolution), field("优先字幕组", groups, "每行一个，越靠前越优先"),
+    card("资源偏好", more.box, fallback.box, field("优先画质", resolution), field("优先字幕组", groups, "每行一个，越靠前越优先"),
       h("div", { class: "two" }, field("标题至少包含一个", need, "每行一个，留空表示不限"), field("标题不能包含", avoid, "每行一个")), field("Mikan 地址", mikan, "打不开时可以换成镜像")),
     card("Bangumi", bangumi.box), card("AList 和光鸭云盘", alist.box), card("Jellyfin", jellyfin.box, jellyfinFields), bar);
   return [heading("设置"), h("div", { class: "stack" }, form,

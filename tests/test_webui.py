@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent)]
 
 import fake_services as fake  # noqa: E402
-from webui import connect, runner as runner_module  # noqa: E402
+from webui import connect, library as library_module, runner as runner_module  # noqa: E402
 from webui.server import App, serve  # noqa: E402
 from webui.settings import Settings, SettingsError  # noqa: E402
 
@@ -152,6 +152,34 @@ class PipelineThroughTheUiTests(WebCase):
         show = self.get("show/900000007")
         self.assertEqual({row["state"] for row in show["episodes"]}, {"present"})
 
+    def test_an_old_show_without_a_mikan_entry_is_found_on_other_sites(self):
+        self.world.show(900000008, "极光旅馆 第二季", 1, 12, 12)
+        season, first = "[诸神字幕组][极光旅馆 第2季][01-12 合集][简体][1080P]", "[诸神字幕组][极光旅馆][01-12 合集][简体][1080P]"
+        self.world.dmhy = [first, season, "[诸神字幕组][极光旅馆 S3][01][简体]"]
+        self.world.acgrip = ["[ANi] 极光旅馆 第二季 - 12 [1080P][简体]"]
+        self.post("setup", SETUP)
+        self.run_once("auto")
+        self.assertIn("番剧/想看/极光旅馆 第二季/EP12.mkv", self.world.files())
+        used = {row["title"] for row in self.get("show/900000008")["tasks"]}
+        self.assertEqual(used, {season})
+        searches = self.world.calls.count("/topics/rss/rss.xml")
+        self.run_once("auto")
+        self.assertEqual(self.world.calls.count("/topics/rss/rss.xml"), searches, "searched again within a day")
+
+        rows = {row["title"]: row for row in self.get(
+            "show/900000008/releases", params={"q": "极光旅馆 第二季"})["releases"]}
+        self.assertEqual(set(rows), {*self.world.dmhy, *self.world.acgrip})
+        self.assertEqual((rows[self.world.dmhy[2]]["season"], rows[self.world.dmhy[2]]["needed"]), ("other", 0))
+        self.assertEqual([rows[title]["season"] for title in (season, first)], ["", "unclear"])
+        self.assertEqual(rows[season]["site"], "动漫花园")
+
+    def test_other_sites_are_left_alone_when_turned_off(self):
+        self.world.dmhy = ["[诸神字幕组][夜航巴士][01-06][简体][1080P]"]
+        self.post("setup", SETUP)
+        self.assertFalse(self.post("settings", {"search_more_sites": False})["search_more_sites"])
+        self.run_once("preview")
+        self.assertNotIn("/topics/rss/rss.xml", self.world.calls)
+
     def test_a_pick_that_cannot_be_used_says_why(self):
         self.post("setup", SETUP)
         self.run_once("scan")
@@ -222,6 +250,14 @@ class DriveErrorTests(WebCase):
         summary = {"errors": [{"stage": "list", "code": "alist_business_error",
                                "message": "AList list business code was not 200: 500 refresh token failed"}]}
         self.assertEqual(runner_module.explain_failure("organize", summary), connect.GUANGYA_LOGIN)
+
+    def test_a_bangumi_outage_while_downloading_is_not_blamed_on_alist(self):
+        for status, words in ((None, "Bangumi 暂时连不上"), (401, "Bangumi 令牌失效")):
+            issue = library_module.downloads.BangumiUnavailable(status)
+            self.assertIn(words, runner_module.explain_failure("download", {
+                "status": "error", "error_type": "BangumiUnavailable", "message": str(issue), "errors": [issue.issue]}))
+        self.assertIn("上次读到的收藏", runner_module.describe(
+            "download", {"submitted_count": 2, "collections_read_at": "2026-01-01T00:00:00+00:00"}, False))
 
     def test_a_refused_jellyfin_refresh_is_not_blamed_on_alist(self):
         text = runner_module.explain_failure("jellyfin", {

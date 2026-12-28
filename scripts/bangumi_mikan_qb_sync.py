@@ -65,10 +65,48 @@ def normalize_title(text: str) -> str:
     return text
 
 
+_SEASON_NUMBER = r"(?:\d{1,2}|[一二三四五六七八九]?十[一二三四五六七八九]?|[一二三四五六七八九])"
+_SEASON = re.compile(
+    rf"第\s*({_SEASON_NUMBER})\s*(?:季|期|部(?!分)|シーズン|シリーズ)|\bseason\s*(\d{{1,2}})\b"
+    r"|(?<![0-9a-z])s(\d{1,2})(?=e\d|(?![0-9a-z]))|\b(\d{1,2})(?:st|nd|rd|th)\s*season\b", re.I)
+
+
+def same_digits(text: str) -> str:
+    """Width, case and Chinese numerals made alike; punctuation stays."""
+    text = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    return text.translate({ord(char): str(value) for value, char in enumerate("零一二三四五六七八九十")})
+
+
+def seasons_in(text: str) -> List[int]:
+    """Every season a title states: 第二季, 第2期, S2, 2nd Season."""
+    found = []
+    for match in _SEASON.finditer(unicodedata.normalize("NFKC", str(text or ""))):
+        value = next(group for group in match.groups() if group)
+        tens, ten, ones = value.rpartition("十")
+        if ten:
+            found.append((int(same_digits(tens)) if tens else 1) * 10 + (int(same_digits(ones)) if ones else 0))
+        else:
+            found.append(int(same_digits(value)))
+    return [number for number in found if number]
+
+
+def split_season(text: str) -> Tuple[str, Optional[int]]:
+    """A title without its season, and the season."""
+    return _SEASON.sub(" ", unicodedata.normalize("NFKC", str(text or ""))).strip(), next(iter(seasons_in(text)), None)
+
+
+def canonical_title(text: str) -> str:
+    """Only the letters and digits, for comparing: 三月的狮子 equals 3月的狮子."""
+    return "".join(char for char in same_digits(text) if char.isalnum())
+
+
 def normalize_mikan_title(text: str) -> str:
-    """Normalize punctuation and width while preserving kana and all scripts."""
-    normalized = unicodedata.normalize("NFKC", str(text or "")).casefold()
-    return "".join(char for char in normalized if char.isalnum())
+    """Make spellings of one title alike while preserving kana and all scripts.
+
+    Bangumi writes 3月的狮子 第二季 where Mikan has 三月的狮子 第2季.
+    """
+    base, season = split_season(text)
+    return canonical_title(base) + (f"s{season}" if season else "")
 
 
 def _explicit_season_marker(text: str) -> Optional[int]:
@@ -187,10 +225,11 @@ def subject_savepath(base_savepath: str, show_title: str, subject_id: str) -> st
     return f"{base_savepath.rstrip('/')}/{folder}"
 
 
-def request(url: str, *, method: str = "GET", headers: Optional[dict] = None, data: Optional[bytes] = None, timeout: int = 30) -> bytes:
+def request(url: str, *, method: str = "GET", headers: Optional[dict] = None, data: Optional[bytes] = None, timeout: int = 30,
+            attempts: int = 3) -> bytes:
     req = urllib.request.Request(url, method=method, headers=headers or {}, data=data)
     last_error = None
-    for attempt in range(3):
+    for attempt in range(attempts):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.read()
@@ -199,7 +238,7 @@ def request(url: str, *, method: str = "GET", headers: Optional[dict] = None, da
             # A definite 4xx answer will not change by asking again.
             permanent = (isinstance(exc, urllib.error.HTTPError)
                          and 400 <= exc.code < 500 and exc.code not in (408, 429))
-            if attempt == 2 or permanent:
+            if attempt == attempts - 1 or permanent:
                 break
             time.sleep(0.4 * (attempt + 1))
     raise last_error
@@ -291,6 +330,40 @@ class BangumiClient:
                 seen[subject_id] = collection_type
                 merged.append(row)
         return merged
+
+
+    def _json(self, path: str) -> dict:
+        value = json.loads(request(self.base_url + path, headers=self._headers(), timeout=20).decode("utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("Bangumi returned no object")
+        return value
+
+    def with_similar_names(self, subject_id: str, title: str) -> Tuple[dict, List[dict]]:
+        """One anime in full, and those with a similar name.
+
+        The older search answers at once where /v0/search often takes half a
+        minute. It lacks the kind of a show, so that is looked up where the name
+        is the same.
+        """
+        subject = self._json(f"/v0/subjects/{urllib.parse.quote(subject_id)}")
+        try:
+            rows = self._json(f"/search/subject/{urllib.parse.quote(title, safe='')}"
+                              "?type=2&responseGroup=large&max_results=25").get("list")
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+            rows = None         # Nothing found.
+        similar = []
+        wanted = canonical_title(title)
+        for row in rows or []:
+            if not isinstance(row, dict) or str(row.get("id")) == subject_id:
+                continue
+            names = [html.unescape(str(row.get(key) or "")) for key in ("name_cn", "name")]
+            if any(canonical_title(split_season(name)[0]) == wanted for name in names):
+                similar.append(self._json(f"/v0/subjects/{row['id']}"))
+            else:
+                similar.append({"id": row.get("id"), "name_cn": names[0], "name": names[1], "date": row.get("air_date")})
+        return subject, similar
 
 
 class MikanClient:
@@ -408,6 +481,7 @@ class MikanClient:
                 "page_url": link,
                 "torrent_url": torrent_url,
                 "description": desc,
+                "published": next((node.text for node in item.iter() if node.tag.endswith("pubDate")), None),
             })
         return items
 

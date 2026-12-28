@@ -13,18 +13,21 @@ from .settings import Settings, SettingsError, read_json
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import bangumi_cloud_download as downloads  # noqa: E402
 import bangumi_mikan_qb_sync as mikan_site  # noqa: E402
+import release_sites  # noqa: E402
 
 
 TASK_LABELS = {"submitted": "等待中", "running": "下载中", "submitting": "核对中",
                "submission_unknown": "核对中", "remote_finished_waiting_for_file": "已下好，等待入库",
                "completed": "已入库", "failed": "下载失败", "rejected": "光鸭拒绝了",
-               "quota_rejected": "超出当日额度", "file_missing": "没找到文件"}
+               "quota_rejected": "超出当日额度", "file_missing": "没找到文件", "stalled": "太久没下完，会换资源"}
 
+SUBTITLES = {2: "简体外挂", 3: "繁体", 4: "繁体外挂"}
 FORMATS = {"movie": "剧场版", "ova": "OVA", "oad": "OAD"}
 
 # code -> (title, what it means / what to do, action offered on the page)
 PROBLEMS = {
-    "mikan_match_not_confident": ("没找到对应的 Mikan 条目", "可能是两边片名不同，选一次条目以后就会自动下载。Mikan 没有它的条目时（老番常见），直接搜资源。", "match"),
+    "mikan_match_not_confident": ("没找到能自动下载的资源", "Mikan 没有它的条目，也没搜到能确定是它、又符合偏好的资源。可以选一次条目，或自己搜资源。", "match"),
+    "same_title_exists": ("有同名的番，没有自动下载", "另有一部番和它同名，光看标题分不清。自己选资源。", "releases"),
     "mikan_override_id_title_unverified": ("选过的 Mikan 条目对不上了", "条目可能改名，重新选一次。", "match"),
     "mikan_override_conflicts_with_subject": ("选过的 Mikan 条目季度不一致", "确认是同一季后重新选一次。", "match"),
     "mikan_override_verification_failed": ("暂时无法核对 Mikan 条目", "Mikan 连不上，下次运行会重试。", None),
@@ -32,7 +35,8 @@ PROBLEMS = {
     "inventory_subject_missing_or_ambiguous": ("分不清云盘里哪个文件夹是它", "云盘里有同名文件夹，或有两部番同名。选一次以后就能认出来。", "folder"),
     "inventory_episode_numbering_unusable": ("集数编号对不上", "Bangumi 和文件的集数编号方式不同，为避免下错已暂停下载。", None),
     "subject_folder_move_blocked": ("文件夹没法移动", "目标位置已有同名文件夹，或原文件夹不见了。在云盘里处理好后会自动继续。", None),
-    "external_subtitles_not_supported": ("资源带外挂字幕，已跳过", "光鸭下载时会丢掉字幕，所以换别的资源。也可以手动选。", "releases"),
+    "subtitles_do_not_match_video": ("外挂字幕和视频对不上", "种子里没有和视频同名的字幕文件，会自动换别的资源再试。", "releases"),
+    "same_torrent_failed": ("种子之前下载失败过", "别的站也是同一个种子，会换别的资源再试。", "releases"),
     "torrent_resolve_failed": ("种子打不开", "会自动换别的资源再试。", "releases"),
     "ambiguous_multi_file_torrent": ("种子里分不清哪个是这一集", "会自动换别的资源再试。", "releases"),
     "batch_files_do_not_map_exactly_to_missing_episodes": ("合集里的文件和缺的集对不上", "可以手动选单集资源。", "releases"),
@@ -55,7 +59,7 @@ PROBLEMS = {
     "different_bangumi_id_at_local_path": ("媒体库文件夹被别的番占用", "删掉媒体库里的旧文件夹后会重新生成。", None),
 }
 # Reported by every run and not something a person has to act on.
-QUIET = {"unmanaged_nfo_kept", "bangumi_episode_coverage_unknown", "ambiguous_show_preserved",
+QUIET = {"external_subtitles_not_supported", "unmanaged_nfo_kept", "bangumi_episode_coverage_unknown", "ambiguous_show_preserved",
          "unmapped_cloud_video", "ordinary_extra_without_bangumi_id", "out_of_range_episode",
          "duplicate_episode_mapping", "incomplete_show_inventory", "present_or_task_already_active",
          "target_episode_already_present", "torrent_hash_already_active", "target_folder_unverified",
@@ -121,7 +125,7 @@ class Library:
         tasks = self.tasks(subject_id)
         by_episode: dict[str, dict] = {}
         for task in tasks:
-            if task["status"] not in ("completed", "failed", "rejected", "quota_rejected", "file_missing"):
+            if task["status"] not in downloads.EPISODE_FREE_STATUSES:
                 for key in task["episodes"]:
                     by_episode.setdefault(key, task)
         episodes = []
@@ -192,20 +196,25 @@ class Library:
             raise SettingsError("Mikan 暂时连不上，稍后再试") from None
 
     def releases(self, subject_id: str, query: str = "") -> dict:
-        """What the show's Mikan entry offers or, with a query, what the whole site does."""
+        """What the show's Mikan entry offers or, with a query, what all release sites have."""
         _category, show = self.find(subject_id)
         mapping = self.mapping(subject_id)
         if not mapping and not query:
             return {"mikan": None, "releases": []}
+        state = self.state()
+        values = self.settings.values
+        names = release_sites.ShowNames((state.get("show_names") or {}).get(subject_id)
+                                        or release_sites.ShowNames.learn({"name": show.get("name")}, []))
         try:
-            items = (self._site().search_rss_items(query) if query
-                     else self._site().fetch_rss_items(str(mapping["id"])))
+            items = (downloads.search_by_hand(
+                release_sites.Sites(values, only_mikan=not values["search_more_sites"]), state, subject_id, query)
+                if query else self._site().fetch_rss_items(str(mapping["id"])))
         except Exception:
-            raise SettingsError("Mikan 暂时连不上，稍后再试") from None
-        filters = self.settings.values["filters"]
+            raise SettingsError(("资源站" if query else "Mikan ") + "暂时连不上，稍后再试") from None
+        filters = values["filters"]
         missing = downloads.missing_episode_map(show)
         used = {str(guid): TASK_LABELS.get(str(task.get("status")), "")
-                for guid, task in (self.state().get("cloud_tasks") or {}).items() if isinstance(task, dict)}
+                for guid, task in (state.get("cloud_tasks") or {}).items() if isinstance(task, dict)}
         rows = []
         for item in items:
             title = item["title"]
@@ -218,15 +227,20 @@ class Library:
                 keys = [key] if key else []
             else:
                 keys = [f"EP{n:02d}" for n in range(span[0], span[1] + 1)] if span else []
+            season = names.season_doubt(title) if query else ""
+            if season == "other":
+                keys = []
+            rank = downloads.subtitle_rank(title, filters)
             rows.append({
-                "guid": item["guid"], "title": title, "episodes": keys, "batch": not single,
+                "subtitles": SUBTITLES.get(rank), "rank": 1 if accepted else rank or 5,
+                "guid": item["guid"], "site": item.get("site"), "season": season, "title": title, "episodes": keys, "batch": not single,
                 "needed": sum(key in missing for key in keys), "recommended": accepted, "score": score,
                 "format": FORMATS.get(mikan_site._explicit_format(title) or ""),
                 "group": mikan_site.extract_subgroup(title, filters), "used": used.get(str(item["guid"])),
             })
         # What fills the most gaps first, films and OVAs after the show itself.
-        rows.sort(key=lambda row: (not row["needed"], bool(row["format"]), -row["needed"], row["episodes"][:1] or ["~"], not row["recommended"], -row["score"]))
-        return {"mikan": mapping, "releases": rows}
+        rows.sort(key=lambda row: (not row["needed"], bool(row["season"]), bool(row["format"]), -row["needed"], row["episodes"][:1] or ["~"], row["rank"], -row["score"]))
+        return {"mikan": mapping, "releases": rows[:500]}
 
     # --- to-do ------------------------------------------------------------
     def todo(self, results: dict) -> list[dict]:

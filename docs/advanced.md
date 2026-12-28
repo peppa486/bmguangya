@@ -7,8 +7,8 @@
 处理链路如下：
 
 1. 从 Bangumi 读取收藏状态和集数元数据，从已挂载光鸭的 AList 文件树读取当前目录。只有完整扫描才会替换最近一次成功库存；失败时保留旧库存并写入失败记录。可在 `inventory.cloud_source` 选择 `alist` 文件 API 或 `guangya_direct` 光鸭目录 API。
-2. 根据新鲜完整库存计算可确认的缺集，并按 Bangumi 收藏状态优先级从 Mikan RSS 匹配简体中文发布。默认跟踪全部收藏类型，默认下载顺序为“在看、想看、看过”；可通过配置缩小范围。DMHY 备用源尚未实现。
-3. 只对已确认缺集提交光鸭任务。单集选择和合集拆分必须能把种子内视频逐一准确映射到已知缺集；无法确认的候选会跳过。合集拆分配置为 `max_batch_episode_span`，没有 `allow_batch_torrent_splitting` 这个配置键。带外挂字幕的多文件种子目前不会提交，以免丢失字幕。
+2. 根据新鲜完整库存计算可确认的缺集，并按 Bangumi 收藏状态优先级从 Mikan RSS 匹配简体中文发布；没有条目或仍缺集时，再搜动漫花园、ACG.RIP 和整个 Mikan（`search_more_sites`）。搜索结果要带有该番在 Bangumi 上的名字或别名，季度一致，发布时间不早于开播；有同名同季的另一部番时不自动下载。已播完的番在各站都没有合适的简体资源时，依次改用简体外挂、繁体、繁体外挂（`subtitle_fallback`）；外挂字幕须与视频同名（可带 `.sc`、`.tc` 等语言后缀），随视频一起下载。默认跟踪全部收藏类型，默认下载顺序为“在看、想看、看过”；可通过配置缩小范围。
+3. 只对已确认缺集提交光鸭任务。单集选择和合集拆分必须能把种子内视频逐一准确映射到已知缺集；无法确认的候选会跳过。合集拆分配置为 `max_batch_episode_span`，没有 `allow_batch_torrent_splitting` 这个配置键。带外挂字幕的多文件种子只在每个视频都有对应字幕时提交。
 4. 先按实际类型处理视频名包装目录：例如真实目录 `EP01.mkv` 会改为 `EP01.mkv [资源包]`，为真正的视频文件释放规范文件名；普通视频文件不受这一步影响。随后按 Bangumi 分类整理已匹配目录，根据完整库存和唯一集号证据归位、规范视频文件名并保留实际视频扩展名。字幕优先按同目录严格同主名配对；没有严格匹配时，只接受一层明确语言标签且仍唯一对应视频，并在目标名保留标签。文件名带有发布标题时，只有能确认是本程序为该条目下载的（父目录是下载记录中的目标名或 `BATCH-EPxx-EPyy` 合集目录），或标题正好等于该番剧名，才会改名；其余以 `release_title_unconfirmed` 留在原处，因为原标题是发现放错季度的唯一线索。带 Special/特别篇 标记的文件不会改成正片集号。未配对字幕、冲突、未知集号、重复映射和无法匹配的文件会保留并写入报告。不会删除光鸭文件或目录，也不会覆盖现有目标。
 5. 从唯一匹配的真实视频生成 `EPxx.strm`，并为唯一 Bangumi 匹配写入带 Bangumi ID 的 `tvshow.nfo`。默认排除 `未标记/待核对-*` 隔离目录及其所有后代；apply 时旧的本机 STRM/本程序 Bangumi NFO 会归档，避免重复包进入 Jellyfin。网页里仍能看到这些真实云端内容。普通未匹配目录仍可以生成播放索引，但不会附加虚构的 Bangumi ID。未知集号不会被猜成普通集；Bangumi 已知 12 集而文件名是 `EP22` 时，不会把它伪装成该条目的普通第 22 集。OVA/SP 等可确认的特殊集单独保留。
 6. 向 Jellyfin 发送媒体库刷新请求。Jellyfin 需要由管理员安装、配置兼容当前 Jellyfin 版本的 Bangumi 元数据插件；HTTP 2xx 只表示刷新请求已接受，不代表插件已完成刮削。
@@ -43,7 +43,7 @@ Bangumi 的 [`ep` 与 `sort`](https://raw.githubusercontent.com/bangumi/api/mast
 | `guangya.cloud_task_scan_timeout_seconds` | 全量扫描光鸭任务列表的总时限，默认 900 秒，范围 1–3600；超时会拒绝使用部分游标结果。进度日志只记录聚合页数、数量和耗时，不记录 URL 或游标。 |
 | `mikan.subject_overrides` | 可选的手工别名映射，只配置确实需要覆盖的 Bangumi subject ID，例如 `{"123456":{"bangumi_id":"7890","title":"Mikan 上的精确标题"}}`。程序会用 Mikan 搜索结果核对 ID 与标题，并继续执行季/格式冲突检查；不匹配时跳过该条目。 |
 | `max_new_cloud_tasks_per_run`, `daily_cloud_task_quota` | 分别限制每轮新建任务数和每日任务数；每日值的代码硬上限为 1000。计数单位是云端任务，合集任务占一个额度。 |
-| `max_batch_episode_span` | 合集拆分允许的集数跨度上限；设为 `0` 关闭。代码只提交能逐个对应已知缺集且无外挂字幕的批量任务。 |
+| `max_batch_episode_span` | 合集拆分允许的集数跨度上限；设为 `0` 关闭。代码只提交能逐个对应已知缺集的批量任务。 |
 | `strm.include_review_directories` | 默认 `false`，不为 `未标记/待核对-*` 及后代创建 STRM/NFO；apply 时把旧的本地生成索引归档。仅在明确希望这些隔离目录也进入 Jellyfin 时设为 `true`。 |
 | `media_root`, `archive_root` | Jellyfin 实际扫描的 STRM 媒体目录和本地旧索引归档目录。二者必须分离；`media_root` 要让 Jellyfin 能读取。 |
 | `jellyfin.base_url`, `jellyfin.token` | Jellyfin API 地址及专用 API token。建议创建权限最小的专用 token。若 token 留空，代码可以从 `jellyfin.db_path` 以只读方式读取 `jellyfin.username` 最近活动会话的 token。 |

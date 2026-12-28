@@ -7,6 +7,7 @@ Used by test_webui.py, and by hand to try the web UI without any account:
 """
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import hashlib
 import json
@@ -14,6 +15,7 @@ import re
 import sys
 import threading
 import time
+from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -36,6 +38,8 @@ class World:
         self.access_token = "cloud-token-1"
         self.shows: dict[int, dict] = {}
         self.mikan: dict[str, dict] = {}
+        self.dmhy: list[str] = []          # titles on the other release sites
+        self.acgrip: list[str] = []
         self.fail: dict[str, int] = {}     # path prefix -> HTTP status
         self.drive_error = ""              # AList works, the drive behind it does not
 
@@ -122,7 +126,7 @@ def demo(task_seconds: float = 0) -> World:
         "[桜都字幕组] 旧书店的雨季 [01-12 合集][1080p][简体内嵌]"])
     world.show(900000003, "海边的修理铺", 2, 12, 12, watched=12, mikan="3003")
     world.show(900000004, "夜航巴士", 3, 10, 6, watched=2, mikan="3004", mikan_name="ナイトバス・ダイアリー", releases=[
-        f"[喵萌奶茶屋] 夜航巴士 [{n:02d}][1080p][简体]" for n in range(1, 7)])
+        f"[喵萌奶茶屋] ナイトバス・ダイアリー [{n:02d}][1080p][简体]" for n in range(1, 7)])
     world.show(900000005, "纸飞机研究社", 3, 12, 12, mikan="3005", releases=[
         f"[千夏字幕组] 纸飞机研究社 [{n:02d}][1080p][简体]" for n in range(1, 13)])
     world.show(900000006, "雾都侦探物语", 1, 6, 0, mikan="3006")
@@ -170,7 +174,9 @@ def make_handler(world: World) -> type[BaseHTTPRequestHandler]:
                 if broken:
                     self.reply({"error": "simulated"}, broken)
                     return
-                for prefix, method in (("/v0/", self.bangumi), ("/api/", self.alist), ("/Home/", self.mikan),
+                for prefix, method in (("/v0/", self.bangumi), ("/search/", self.bangumi), ("/api/", self.alist),
+                                       ("/topics/", self.dmhy), ("/files/", self.dmhy), ("/.xml", self.acgrip),
+                                       ("/Home/", self.mikan),
                                        ("/RSS/", self.mikan), ("/torrent/", self.torrent), ("/System/", self.jellyfin),
                                        ("/Library/", self.jellyfin), ("/nd.", self.guangya),
                                        ("/cloudcollection/", self.guangya)):
@@ -188,6 +194,17 @@ def make_handler(world: World) -> type[BaseHTTPRequestHandler]:
                 self.reply({"username": "tester", "nickname": "测试用户"})
                 return
             offset, limit = int(query.get("offset", 0)), int(query.get("limit", 50))
+            if path.startswith("/search/subject/"):
+                word = unquote(path).rsplit("/", 1)[-1]
+                self.reply({"results": 1, "list": [{"id": key, "name": show["name"], "name_cn": show["name"], "air_date": self.airdate(show, 1)}
+                                                   for key, show in world.shows.items() if word in show["name"]]})
+                return
+            if path.startswith("/v0/subjects/"):
+                key = int(path.rsplit("/", 1)[-1])
+                show = world.shows[key]
+                self.reply({"id": key, "name": show["name"], "name_cn": show["name"], "platform": "TV", "eps": show["total"],
+                            "date": self.airdate(show, 1), "infobox": [{"key": "别名", "value": [{"v": row} for row in show.get("aliases", [])]}]})
+                return
             if path.endswith("/collections"):
                 rows = [{"subject_id": key, "type": show["kind"], "ep_status": show["watched"], "vol_status": 0,
                          "updated_at": "2026-12-01T00:00:00+08:00",
@@ -310,9 +327,33 @@ def make_handler(world: World) -> type[BaseHTTPRequestHandler]:
                 for key, index, title in found)
             self.reply(f"<rss><channel>{items}</channel></rss>", kind="application/xml")
 
+        # --- other release sites ------------------------------------------
+        def dmhy(self, path: str, query: dict, _raw: bytes) -> None:
+            digests = {hashlib.sha1(title.encode()).hexdigest(): title for title in world.dmhy}
+            if path.startswith("/files/"):
+                _, _, year, month, day, name = path.split("/")
+                assert f"{year}-{month}-{day}" == dt.date.today().isoformat()
+                self.reply(f"torrent:{digests[name.split('.')[0]]}:end".encode(), kind="application/x-bittorrent")
+                return
+            words = query.get("keyword", "").split()
+            when = format_datetime(dt.datetime.combine(dt.date.today(), dt.time(0, 30), dt.timezone(dt.timedelta(hours=8))))
+            self.reply("<rss><channel>" + "".join(
+                f"<item><title><![CDATA[{title}]]></title><link>http://share.dmhy.org/{digest}</link><pubDate>{when}</pubDate>"
+                f'<enclosure url="magnet:?xt=urn:btih:{base64.b32encode(bytes.fromhex(digest)).decode()}&amp;dn=" length="1"/></item>'
+                for digest, title in digests.items() if all(word in title for word in words)) + "</channel></rss>", kind="application/xml")
+
+        def acgrip(self, _path: str, query: dict, _raw: bytes) -> None:
+            base = "http://" + self.headers["Host"]
+            words = query.get("term", "").split()
+            self.reply("<rss><channel>" + "".join(
+                f"<item><title>{escape(title)}</title><link>{base}/t/{index}</link>"
+                f'<enclosure url="{base}/torrent/acgrip/{index}.torrent" type="application/x-bittorrent"/></item>'
+                for index, title in enumerate(world.acgrip) if all(word in title for word in words)) + "</channel></rss>", kind="application/xml")
+
         def torrent(self, path: str, _query: dict, _raw: bytes) -> None:
             _, _, show, index = unquote(path).split("/")
-            title = world.mikan[show]["releases"][int(index.split(".")[0])]
+            titles = world.acgrip if show == "acgrip" else world.mikan[show]["releases"]
+            title = titles[int(index.split(".")[0])]
             self.reply(f"torrent:{title}:end".encode(), kind="application/x-bittorrent")
 
         def jellyfin(self, path: str, _query: dict, _raw: bytes) -> None:
@@ -336,6 +377,7 @@ def start(world: World, port: int = 0) -> tuple[ThreadingHTTPServer, str]:
 def config_for(address: str) -> dict:
     """Only addresses; everything else is entered through the setup guide."""
     return {"app": {"configured": False}, "bangumi": {"base_url": address}, "mikan": {"base_url": address},
+            "site_urls": {"dmhy": address, "dmhy_files": address + "/files", "acgrip": address},
             "guangya": {"api_base": address, "root_dir": "", "min_request_interval_seconds": 0}, "alist": {"api_base": address}}
 
 

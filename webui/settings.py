@@ -26,6 +26,8 @@ DEFAULTS: dict[str, Any] = {
     "daily_cloud_task_quota": 1000,
     "max_batch_episode_span": 52,
     "limit_airing_subjects_to_latest": False,
+    "search_more_sites": True,
+    "subtitle_fallback": True,
     "ignored_subject_ids": [],
     "bangumi": {"base_url": "https://api.bgm.tv", "username": "", "access_token": "",
                 "user_agent": "bmguangya/2.0 (https://github.com/peppa486/bmguangya)"},
@@ -62,7 +64,8 @@ EDITABLE = {
     "filters": set(DEFAULTS["filters"]),
     "reconcile": {"organize_unassigned", "collapse_verified_duplicate_directories"},
     "jellyfin": {"base_url", "token"},
-    None: {"download_collection_types", "max_new_cloud_tasks_per_run", "media_root"},
+    None: {"download_collection_types", "max_new_cloud_tasks_per_run", "media_root", "search_more_sites",
+           "subtitle_fallback"},
 }
 
 
@@ -217,6 +220,8 @@ class Settings:
         values["bangumi"]["username"] = str(values["bangumi"]["username"] or "").strip()
         values["max_new_cloud_tasks_per_run"] = _whole(
             values["max_new_cloud_tasks_per_run"], "每次最多下载", 1, 1000)
+        for key in ("search_more_sites", "subtitle_fallback"):
+            values[key] = bool(values[key])
         kinds = values["download_collection_types"]
         if not isinstance(kinds, list) or any(kind not in (1, 2, 3) for kind in kinds):
             raise SettingsError("下载范围只能选在看、想看、看过")

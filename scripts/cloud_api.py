@@ -8,6 +8,7 @@ and asks AList to refresh its mounted storage before re-reading credentials.
 from __future__ import annotations
 
 import json
+import re
 import logging
 import math
 import sqlite3
@@ -79,9 +80,11 @@ def _bounded_attempts(config: dict) -> int:
 
 
 class GuangYaAPIError(RuntimeError):
-    def __init__(self, message: str, *, code: Optional[int] = None, retryable: bool = False):
+    def __init__(self, message: str, *, code: Optional[int] = None, retryable: bool = False, detail: Any = ""):
         super().__init__(message)
         self.code = code
+        # GuangYa's own words, kept out of the message; anything like a token is masked.
+        self.detail = re.sub(r"(?i)bearer\s+\S+|[A-Za-z0-9_.+/=-]{16,}", "***", str(detail or ""))[:120]
         self.retryable = retryable
 
 
@@ -356,13 +359,13 @@ class GuangYaClient:
                 numeric_code = int(code) if code is not None else None
             except (TypeError, ValueError):
                 numeric_code = None
-            raise GuangYaAPIError("GuangYa request reported failure", code=numeric_code)
+            raise GuangYaAPIError("GuangYa request reported failure", code=numeric_code, detail=payload.get("msg"))
         if code not in (None, 0, 200, "0", "200"):
             try:
                 numeric_code = int(code)
             except (TypeError, ValueError):
                 numeric_code = None
-            raise GuangYaAPIError("GuangYa business request failed", code=numeric_code)
+            raise GuangYaAPIError("GuangYa business request failed", code=numeric_code, detail=payload.get("msg"))
         data = payload.get("data")
         if msg not in {"success", "ok"} and code not in (0, 200, "0", "200"):
             raise GuangYaAPIError("GuangYa request failed")

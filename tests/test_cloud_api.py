@@ -58,6 +58,12 @@ class GuangYaEnvelopeTests(unittest.TestCase):
                 "msg": "error Bearer private-token", "code": 403, "data": {},
             }))
         self.assertNotIn("private-token", str(caught.exception))
+        self.assertNotIn("private-token", caught.exception.detail)
+
+    def test_the_reason_guangya_gives_is_kept_apart(self):
+        with self.assertRaises(GuangYaAPIError) as caught:
+            GuangYaClient._decode(FakeResponse({"msg": "任务数已达上限", "code": 352, "data": {}}))
+        self.assertEqual((caught.exception.code, caught.exception.detail), (352, "任务数已达上限"))
 
     def test_quota_rejection_retains_business_code(self):
         with self.assertRaises(GuangYaAPIError) as caught:

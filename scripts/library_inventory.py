@@ -1559,19 +1559,30 @@ def load_episode_cache(path: Path) -> Tuple[dict, Optional[str]]:
 
 
 def _remember_collections(cache: dict, username: str, rows: Sequence[dict], fetched_at: str) -> None:
-    """Keep what a scan needs from a successful read, for when Bangumi cannot be reached."""
+    """Keep what scans and downloads need from a successful read, for when Bangumi cannot be reached."""
     cache["collections"] = {"username": username, "fetched_at": fetched_at, "data": [
-        {"subject_id": row["subject_id"], "collection_type": row["collection_type"],
-         "subject": {key: (row.get("subject") or {}).get(key) for key in ("id", "name", "name_cn")}}
+        {**{key: row.get(key) for key in ("subject_id", "collection_type", "ep_status", "vol_status", "updated_at")},
+         "subject": {key: (row.get("subject") or {}).get(key) for key in (
+             "id", "name", "name_cn", "date", "eps", "total_episodes", "platform")}}
         for row in rows]}
+
+
+def last_known_collections(cache: Any, username: str, now: Optional[dt.datetime] = None) -> Optional[dict]:
+    """What _remember_collections saved for this user, unless it is empty or too old."""
+    saved = cache.get("collections") if isinstance(cache, dict) else None
+    if (not isinstance(saved, dict) or saved.get("username") != username
+            or not isinstance(saved.get("data"), list) or not saved["data"]):
+        return None
+    age = age_seconds(saved.get("fetched_at"), now=now)
+    return saved if age is not None and age <= COLLECTIONS_FALLBACK_SECONDS else None
 
 
 def _collections_or_last_known(client: BangumiClient, cache: dict, username: str,
                                now: Optional[dt.datetime] = None) -> Tuple[List[dict], Optional[dict]]:
     """Read the collections, or use the last ones while Bangumi is out of reach.
 
-    Files can still be sorted and get playback files then. New downloads read
-    Bangumi themselves, so they wait. A refused token is not an outage.
+    Files can still be sorted and get playback files then, and the download
+    step uses the same list. A refused token is not an outage.
     """
     try:
         return client.collections(), None
@@ -1579,11 +1590,8 @@ def _collections_or_last_known(client: BangumiClient, cache: dict, username: str
         status = exc.issue.get("http_status")
         if exc.issue.get("code") != "http_error" or (status is not None and status < 500):
             raise
-        saved = cache.get("collections")
-        if not isinstance(saved, dict) or saved.get("username") != username or not isinstance(saved.get("data"), list):
-            raise
-        age = age_seconds(saved.get("fetched_at"), now=now)
-        if not saved["data"] or age is None or age > COLLECTIONS_FALLBACK_SECONDS:
+        saved = last_known_collections(cache, username, now=now)
+        if not saved:
             raise
         return [dict(row) for row in saved["data"]], saved
 

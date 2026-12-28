@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bangumi → Mikan → GuangYa offline download.
+"""Bangumi → Mikan and other release sites → GuangYa offline download.
 
 Primary path:
 - Read tracked Bangumi anime collections
@@ -19,11 +19,14 @@ from __future__ import annotations
 import argparse
 import copy
 import contextlib
+import http.client
 import logging
 import json
 import os
 import re
 import sys
+import unicodedata
+import urllib.error
 from datetime import datetime, date, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
@@ -35,6 +38,9 @@ sys.path.insert(0, str(SCRIPT_DIR))
 import settle  # type: ignore
 from cloud_api import GuangYaAPIError, GuangYaClient  # type: ignore
 from episode_titles import mask_title_number  # type: ignore
+from library_inventory import last_known_collections  # type: ignore
+from reconcile_cloud_library import _normalize_stem, _subtitle_language_suffix  # type: ignore
+from release_sites import ShowNames, Sites, search_words  # type: ignore
 from bangumi_mikan_qb_sync import (  # type: ignore
     BangumiClient,
     COLLECTION_TYPE_LABELS,
@@ -47,6 +53,7 @@ from bangumi_mikan_qb_sync import (  # type: ignore
     normalize_mikan_title,
     parse_episode_number,
     score_item,
+    split_season,
     validate_cached_mikan_mapping,
     write_json,
 )
@@ -68,15 +75,22 @@ CLOUD_RESOLVE_TORRENT_URL = "https://api.guangyapan.com/cloudcollection/v1/resol
 SUBJECT_SYNC_PENDING_GRACE_SECONDS = 6 * 3600
 UNKNOWN_SUBMISSION_GRACE_SECONDS = 3600
 DEFAULT_FINISHED_TASK_GRACE_HOURS = 72
+# GuangYa keeps a torrent without seeders open for days and reports no progress.
+STALLED_TASK_SECONDS = 24 * 3600
 # How long a release is passed over after it proved unusable, so that another
 # release of the same episode gets its turn.
 SOURCE_RETRY_HOURS = {
     "torrent_resolve_failed": 6, "task_rejected": 6, "cloud_task_failed": 24,
+    "cloud_task_stalled": 24, "same_torrent_failed": 24,
     "batch_files_do_not_map_exactly_to_missing_episodes": 24,
     "torrent_hash_already_active": 24,
 }
 DEFAULT_SOURCE_RETRY_HOURS = 7 * 24
 MAX_CONSECUTIVE_SERVICE_FAILURES = 3
+# Each of these shows takes a dozen requests, so a long wish list is worked off
+# over several runs instead of all at once.
+MAX_SITE_SEARCHES_PER_RUN = 10
+SHOW_NAMES_SECONDS = 30 * 24 * 3600
 COLLECTION_DIR_LABELS = {
     1: "想看",
     2: "看过",
@@ -353,12 +367,20 @@ def is_single_episode_candidate(title: str) -> bool:
     ]):
         return False
 
+    # A bonus disc numbers its extras from 01 as well: 【BD特典】[番名][01]. An
+    # episode that comes with extras says so: [01+特典], 附特典.
+    if "特典" in re.sub(r"[+＋&＆附含带帶送]\s*(?:BD|DVD|映像|影像|特装|特裝|\s)*特典", "", text, flags=re.I):
+        return False
+
     # Some Mikan titles wrap ranges in Chinese brackets, e.g. 【第01-99话】.
     # The shared extract_episode_span() may parse those as the first episode only,
     # so reject explicit multi-episode ranges here before trusting the parser.
     explicit_range_patterns = [
         r"S\d{1,2}E\d{1,3}\s*[-~～—–]\s*(?:S\d{1,2})?E?\d{1,3}(?![0-9A-Za-z])",
         r"第\s*\d{1,3}\s*[-~～—–]\s*\d{1,3}\s*[话話集]",
+        # Two episodes in one file, e.g. 【第11+12话】 or [11&12].
+        r"第\s*\d{1,3}\s*[+＋&＆]\s*\d{1,3}\s*[话話集]",
+        r"[\[【(（]\s*\d{1,3}\s*[+＋&＆]\s*\d{1,3}\s*[\]】)）]",
         # [01-13Fin], [01-13 END], 【第01-99话】, (01~12)
         r"[\[【(（]\s*(?:第\s*)?\d{1,3}(?:v\d{1,2})?\s*[-~～—–]\s*\d{1,3}(?:v\d{1,2})?\s*(?:[A-Za-z0-9]{1,6})?\s*(?:[话話集])?\s*[\]】)）]",
         r"\b(?:ep|e)?\s*\d{1,3}(?:v\d{1,2})?\s*[-~～—–]\s*\d{1,3}(?:v\d{1,2})?\s*(?:fin|end)?\b",
@@ -1039,7 +1061,14 @@ def apply_subject_sync_actions(client: Optional[GuangYaClient], root_dir_id: str
 
 
 def resolve_torrent(client: GuangYaClient, torrent_url: str) -> Dict[str, Any]:
-    return client.resolve_torrent(torrent_url)
+    resolved = client.resolve_torrent(torrent_url)
+    # GuangYa leaves out a value of zero, so the first file comes without its index.
+    files = [row for row in (((resolved.get("data") or {}).get("btResInfo") or {}).get("subfiles") or [])
+             if isinstance(row, dict) and row.get("fileName") and not row.get("isDir") and not row.get("subfiles")]
+    first = [row for row in files if row.get("fileIndex") is None]
+    if len(first) == 1 and all(str(row.get("fileIndex")) != "0" for row in files):
+        first[0]["fileIndex"] = 0
+    return resolved
 
 
 def create_cloud_task(client: GuangYaClient, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1047,12 +1076,74 @@ def create_cloud_task(client: GuangYaClient, payload: Dict[str, Any]) -> Dict[st
 
 
 TERMINAL_TASK_STATUSES = {"failed", "rejected", "quota_rejected", "completed", "file_missing"}
+# A stalled task is still open at GuangYa: its torrent is not submitted again,
+# but the episode may come from another release.
+EPISODE_FREE_STATUSES = TERMINAL_TASK_STATUSES | {"stalled"}
 VIDEO_SUFFIXES = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts"}
 SUBTITLE_SUFFIXES = {".ass", ".ssa", ".srt", ".vtt", ".sup", ".idx", ".sub"}
 
 
+# Words that say which subtitles a release has, as opposed to what else is unwanted.
+SUBTITLE_WORDS = {"big5", "cht", "tc", "繁", "繁体", "繁體", "繁中", "外挂", "外掛", "外挂字幕", "外掛字幕"}
+
+
+def subtitle_rank(title: str, filters: dict, separate: bool = False) -> Optional[int]:
+    """1 simplified, 2 simplified as separate files, 3 traditional, 4 traditional as separate files.
+
+    None when the title does not say that there are Chinese subtitles.
+    """
+    text = unicodedata.normalize("NFKC", str(title or "")).casefold()
+    if re.search(r"日[语語文]字?幕?外[挂掛]|外[挂掛]日[语語文]|生肉|[无無]字幕", text):
+        return None
+    separate = separate or bool(re.search(r"外[挂掛]", text))
+    if any(word.casefold() in text for word in filters.get("require_keywords_any") or ["简", "chs", "gb"]):
+        return 2 if separate else 1
+    if re.search(r"繁|cht|big5|外掛|(?<![a-z])tc(?![a-z])", text):
+        return 4 if separate else 3
+    return 2 if separate else None
+
+
+def by_subtitle_rank(items: List[dict], filters: dict, unusable: dict) -> List[List[dict]]:
+    """Releases in the order to fall back to, best subtitles first."""
+    ranks: List[List[dict]] = [[], [], [], []]
+    for item in items:
+        reason = (unusable.get(str(item.get("guid") or "")) or {}).get("reason")
+        # Known by now to have its subtitles in separate files; that is all that was wrong with it.
+        separate = reason == "external_subtitles_not_supported"
+        if reason and not separate:
+            continue
+        title = str(item.get("title") or "")
+        rank = subtitle_rank(title, filters, separate)
+        if rank:
+            ranks[rank - 1].append({**item, "shown_title": title, "subtitle_rank": rank,
+                                    "title": re.sub(r"外[挂掛](?:字幕)?", " ", title)})
+    return ranks
+
+
+def matching_subtitle_indexes(bt_info: dict, video_indexes: List[int]) -> Optional[List[int]]:
+    """Subtitle files for exactly these videos, or None when one of them has none.
+
+    The names must match the way the organizer pairs them later.
+    """
+    files = [row for row in bt_info.get("subfiles") or [] if isinstance(row, dict) and row.get("fileIndex") is not None]
+    subtitles: Dict[str, List[int]] = {}
+    for row in files:
+        name = str(row.get("fileName") or "")
+        if Path(name).suffix.lower() in {".ass", ".srt", ".ssa", ".vtt"}:
+            for stem in {_normalize_stem(name), _subtitle_language_suffix(name)[0]} - {None}:
+                subtitles.setdefault(stem, []).append(int(row["fileIndex"]))
+    found: List[int] = []
+    for index in video_indexes:
+        video = next((str(row.get("fileName") or "") for row in files if int(row["fileIndex"]) == index), "")
+        matches = subtitles.get(_normalize_stem(video)) if video else None
+        if not matches:
+            return None
+        found += matches
+    return found
+
+
 def has_external_subtitle_files(bt_info: dict) -> bool:
-    """Reject multi-file torrents with sidecar subtitles we cannot preserve."""
+    """Whether a torrent has subtitles that need to be selected along with the video."""
     return any(Path(str(item.get("fileName") or "")).suffix.lower() in SUBTITLE_SUFFIXES
                for item in (bt_info.get("subfiles") or []) if isinstance(item, dict))
 
@@ -1277,7 +1368,7 @@ def limit_batch_missing_episodes(missing: Dict[str, dict], subject_row: dict, cf
 
 def choose_batch_video_file_indexes(bt_info: dict, expected_episode_keys: List[str]) -> Optional[List[int]]:
     """Map a resolved torrent to exactly one file index per expected episode."""
-    if not isinstance(bt_info.get("subfiles"), list) or has_external_subtitle_files(bt_info):
+    if not isinstance(bt_info.get("subfiles"), list):
         return None
     expected_order = [canonical_episode_key(key) for key in expected_episode_keys]
     if (not expected_order or len(set(expected_order)) != len(expected_order)
@@ -1340,12 +1431,27 @@ def refresh_cloud_tasks(client: Optional[GuangYaClient], state: dict,
             task.update(status="remote_finished_waiting_for_file", quota_reserved=True)
         elif status == 3:
             if task.get("status") != "failed":
-                mark_source_unusable(state, guid, "cloud_task_failed")
+                task["failures"] = int(task.get("failures") or 0) + 1
+                mark_source_unusable(state, guid, "cloud_task_failed" if task["failures"] == 1 else "cloud_task_failed_again")
             task.update(status="failed", quota_reserved=False)
         elif status == 5:
             task.update(status="running", quota_reserved=True)
         else:
             task["status"] = f"remote_status_{status}"
+
+
+def give_up_waiting_for_stalled_tasks(state: dict) -> None:
+    """Let another release have its turn when a download is still open after a day.
+
+    Runs after every refresh, which reports such a task as open again. A stalled
+    task that does finish later is recognised by its file like any other.
+    """
+    for guid, task in (state.get("cloud_tasks") or {}).items():
+        if (isinstance(task, dict) and task.get("task_id") and task.get("remote_status") in (1, 5)
+                and task.get("status") in {"submitted", "running", "stalled"}
+                and (seconds_since(task.get("submitted_at")) or 0) > STALLED_TASK_SECONDS):
+            task.update(status="stalled", quota_reserved=False)
+            mark_source_unusable(state, guid, "cloud_task_stalled")
 
 
 def adopt_unknown_submissions(state: dict, remote_tasks: List[dict]) -> None:
@@ -1980,6 +2086,24 @@ def apply_episode_limit(chosen_items: List[dict], cfg: dict, row: dict, collecti
     limited = ordered[:raw_limit]
     return sorted(limited, key=episode_selection_sort_key)
 
+def pick_with_replacements(rss_items: List[dict], unusable: List[dict], filters: dict,
+                           locked_subgroup: Optional[str], finished: bool = False) -> List[dict]:
+    """One release per episode from the show's usual group.
+
+    Another group steps in for episodes whose release proved unusable. While a
+    show airs, an episode the usual group has not published yet waits for it;
+    once it has finished, nothing more is to be expected from them.
+    """
+    chosen = pick_best_per_episode(rss_items, filters, locked_subgroup=locked_subgroup)
+    if not locked_subgroup or not (unusable or finished):
+        return chosen
+    failed = {item["episode_key"] for item in
+              pick_best_per_episode(unusable, filters, locked_subgroup=locked_subgroup)}
+    offered = {item["episode_key"] for item in chosen}
+    return chosen + [item for item in pick_best_per_episode(rss_items, filters, locked_subgroup=None)
+                     if item["episode_key"] not in offered and (finished or item["episode_key"] in failed)]
+
+
 def pick_best_per_episode(
     rss_items: List[dict],
     filters: dict,
@@ -2052,6 +2176,81 @@ def pick_best_per_episode(
     return sorted(grouped.values(), key=lambda x: (-x["score"], x["title"]))
 
 
+def tried_within(times: dict, subject_id: str, seconds: float) -> bool:
+    age = seconds_since(times.get(subject_id))
+    return age is not None and age < seconds
+
+
+def mikan_search_words(subject: dict) -> List[str]:
+    """Bangumi's titles, then without the season, which Mikan may write differently."""
+    names = [name for name in (subject.get("name_cn"), subject.get("name")) if name]
+    return list(dict.fromkeys(names + search_words(names)[0]))
+
+
+def search_by_hand(sites: Sites, state: dict, subject_id: str, query: str) -> List[dict]:
+    """What the web page showed for this query, found again."""
+    items, down = sites.search([query, *(state.get("show_names", {}).get(subject_id) or {}).get("names", [])])
+    if not items and down:
+        raise OSError("no release site answered")
+    return items
+
+
+def releases_from_sites(sites: Sites, bangumi: BangumiClient, state: dict, subject_id: str, subject: dict,
+                        filters: dict) -> Tuple[List[dict], str]:
+    """Releases anywhere that are certainly this show, or why there are none."""
+    known = state["show_names"].get(subject_id)
+    if not known or not tried_within({subject_id: known.get("at")}, subject_id, SHOW_NAMES_SECONDS):
+        title = subject.get("name_cn") or subject.get("name") or ""
+        try:
+            own, similar = bangumi.with_similar_names(subject_id, split_season(title)[0] or title)
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            logger.warning("Bangumi search failed for subject %s (%s)", subject_id, type(exc).__name__)
+            return [], "unreachable"
+        known = state["show_names"][subject_id] = {**ShowNames.learn({**subject, **own}, similar), "at": now()}
+    names = ShowNames(known)
+    if names.shared:
+        return [], "same_title_exists"
+    items, down = sites.search(names.names)
+    if down:
+        logger.warning("release sites that did not answer: %s", ", ".join(down))
+        if len(down) == sites.count:
+            return [], "unreachable"
+    # A dub in Cantonese is as unwanted as one that spells it out.
+    no_cantonese = any("粤" in word for word in filters.get("exclude_keywords") or [])
+    return [item for item in items if names.fits(item["title"], item.get("published"))
+            and not (no_cantonese and "粤" in item["title"])], ""
+
+
+class BangumiUnavailable(RuntimeError):
+    def __init__(self, status: Optional[int]):
+        super().__init__("Bangumi collections could not be read")
+        self.issue = {"stage": "bangumi_collections", "code": "http_error", "http_status": status}
+
+
+def collections_or_last_known(bangumi: BangumiClient, cfg: dict,
+                              tracked_types: List[int]) -> Tuple[List[dict], Optional[str]]:
+    """Read the collections, or use the scan's last ones while Bangumi is out of reach.
+
+    The second value is when those were read. A refused token is not an outage.
+    """
+    try:
+        return bangumi.get_combined_anime_collections(tracked_types), None
+    except (OSError, http.client.HTTPException) as exc:
+        status = exc.code if isinstance(exc, urllib.error.HTTPError) else None
+        saved = None
+        path = (cfg.get("cache") or {}).get("path") or (cfg.get("inventory") or {}).get("cache_path")
+        if path and (status is None or status >= 500):
+            try:
+                saved = last_known_collections(read_json(path), cfg["bangumi"]["username"])
+            except (OSError, ValueError):
+                pass
+        # Older versions saved too little to choose downloads by.
+        if not saved or not all("ep_status" in row for row in saved["data"]):
+            raise BangumiUnavailable(status) from None
+        logger.warning("Bangumi is out of reach; using the collections read at %s", saved["fetched_at"])
+        return [row for row in saved["data"] if row["collection_type"] in tracked_types], saved["fetched_at"]
+
+
 def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: bool) -> dict:
     mikan_config = cfg.get("mikan", {})
     subject_overrides, invalid_subject_overrides = parse_mikan_subject_overrides(mikan_config)
@@ -2079,15 +2278,18 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
         "subject_to_mikan": {}, "subject_to_mikan_title": {},
         "subject_subgroups": {}, "tracked_subjects": {}, "removed_subject_ids": [],
         "cloud_tasks": {}, "subject_locations": {},
+        "show_names": {}, "site_searches": {}, "mikan_misses": {},
     }.items():
         state.setdefault(key, default)
     state["cloud_tasks"] = dict(state["cloud_tasks"] or {})
 
     bangumi = BangumiClient(cfg["bangumi"])
     mikan = MikanClient(mikan_config)
+    sites = Sites(cfg) if cfg.get("search_more_sites") else None
+    site_searches_left = MAX_SITE_SEARCHES_PER_RUN
     tracked_types = [int(value) for value in cfg.get("tracked_collection_types", [1, 2, 3, 4, 5])]
     download_order = [int(value) for value in cfg.get("download_collection_types", [3, 1, 2])]
-    collections = bangumi.get_combined_anime_collections(tracked_types)
+    collections, last_known_at = collections_or_last_known(bangumi, cfg, tracked_types)
     priority = {ctype: index for index, ctype in enumerate(download_order)}
 
     def sort_key(row):
@@ -2124,6 +2326,7 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
     if client is not None:
         adopt_unknown_submissions(state, remote_tasks)
     refresh_cloud_tasks(client, state, remote_tasks=remote_tasks)
+    give_up_waiting_for_stalled_tasks(state)
     children_cache: Dict[str, List[dict]] = {}
     if client is not None and _subject_sync_has_pending(state):
         root_name = (cfg.get("guangya") or {}).get("root_dir", DEFAULT_ROOT_DIR)
@@ -2181,6 +2384,13 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
         # Asked for these shows only: leave the folders of all others to a full run.
         postponed = {str(action["subject_id"]) for action in actions} - download_subject_ids
         actions = [action for action in actions if str(action["subject_id"]) in download_subject_ids]
+    waiting_for_bangumi = set()
+    if last_known_at:
+        # A list that may be out of date must not move a folder back, nor
+        # download into the folder it would have been moved to.
+        waiting_for_bangumi = {str(action["subject_id"]) for action in actions}
+        postponed |= waiting_for_bangumi
+        actions = []
     blocked_actions: List[dict] = []
     applied_actions = apply_subject_sync_actions(client, root_id, actions, state, dry_run=dry_run,
                                                  children_cache=children_cache,
@@ -2239,11 +2449,14 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
     planned: List[dict] = []
     unresolved: List[dict] = []
     skipped: List[dict] = []
-    dedup_stats = {"rss_items": 0, "eligible_missing_episodes": 0, "subjects_processed": 0}
+    dedup_stats = {"rss_items": 0, "eligible_missing_episodes": 0, "subjects_processed": 0, "site_items": 0}
     quota_exhausted = remaining_quota == 0
     unknown_submission = False
     api_error_count = 0
     stop_after_api_error = False
+    refused: List[str] = []         # Releases turned down since the last accepted one.
+    refused_count = 0
+    refusal: Dict[str, Any] = {}
     processed_subjects = set()
     mikan_failures = cloud_failures = 0
     mikan_unavailable = False
@@ -2253,6 +2466,107 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
         skipped.append({"subject_id": subject_id, "episode_key": episode_key, "reason": reason, **extra})
         if guid:
             mark_source_unusable(state, guid, reason)
+
+    def eligible_releases(row: dict, subject_id: str, inventory_show: dict, missing: Dict[str, dict],
+                          rss_items: List[dict], filters: dict = filters, fallback: bool = False,
+                          ) -> Tuple[List[tuple], List[dict], Dict[str, dict]]:
+        """What to submit out of these releases, remarks, and the episodes no task is working on.
+
+        For a ``fallback`` the releases were already checked and sorted out.
+        """
+        notes: List[dict] = []
+        unusable = [] if selected_guids or fallback else [
+            item for item in rss_items if str(item.get("guid") or "") in state["unusable_sources"]]
+        rss_items = [item for item in rss_items
+                     if (str(item.get("guid") or "") in selected_guids if selected_guids
+                         else fallback or str(item.get("guid") or "") not in state["unusable_sources"])]
+        locked_subgroup = None if selected_guids or fallback else state["subject_subgroups"].get(subject_id)
+        chosen = pick_with_replacements(rss_items, unusable, filters, locked_subgroup,
+                                        finished=not is_subject_airing(row, cfg))
+        related = [other for other in collections if other is not row]
+        eligible = []
+        batch_missing = {
+            key: episode for key, episode in missing.items()
+            if not has_active_episode_task(state, subject_id, key)
+        }
+        if not selected_guids:
+            batch_missing = limit_batch_missing_episodes(batch_missing, row, cfg)
+        batch_candidates = []
+        if max_batch_episode_span >= 2:
+            if _has_nonidentity_episode_numbering(inventory_show):
+                has_batch_source = any(
+                    (span := extract_episode_span(str(item.get("title") or "")))
+                    and span[0] != span[1]
+                    and score_item(str(item.get("title") or ""), filters,
+                                   locked_subgroup=locked_subgroup)[0]
+                    and item_matches_subject_partition(row, str(item.get("title") or ""), related)
+                    for item in rss_items
+                )
+                if has_batch_source:
+                    notes.append({"subject_id": subject_id, "episode_key": "BATCH",
+                                    "reason": "batch_episode_numbering_translation_unsupported"})
+            elif selected_guids:
+                batch_candidates = choose_picked_batches(
+                    rss_items, filters, batch_missing, inventory_show, row, related,
+                    max_episode_count=max_batch_episode_span,
+                )
+            else:
+                batch_candidate = choose_exact_batch_candidate(
+                    rss_items, filters, batch_missing, inventory_show, row, related,
+                    locked_subgroup=locked_subgroup,
+                    max_episode_count=max_batch_episode_span,
+                )
+                batch_candidates = [batch_candidate] if batch_candidate else []
+        in_picked_batch = set()
+        for batch_candidate in batch_candidates:
+            guid = str(batch_candidate.get("guid") or "")
+            torrent_url = batch_candidate.get("torrent_url") or batch_candidate.get("link") or batch_candidate.get("url")
+            prior_attempt = state["cloud_tasks"].get(guid) if guid else None
+            if (guid and torrent_url
+                    and not (isinstance(prior_attempt, dict)
+                             and prior_attempt.get("status") not in {"failed", "rejected", "quota_rejected"})):
+                batch_keys = list(batch_candidate.get("batch_episode_keys") or [])
+                eligible.append((f"BATCH-{batch_keys[0]}-{batch_keys[-1]}", batch_candidate,
+                                 str(torrent_url), guid, True, batch_keys))
+                if selected_guids:
+                    in_picked_batch.update(batch_keys)
+            else:
+                notes.append({"subject_id": subject_id, "episode_key": "BATCH",
+                                "reason": "batch_source_already_attempted_or_incomplete"})
+        singles: Dict[str, tuple] = {}
+        for item in chosen:
+            source_episode_key = inventory_episode_key(item)
+            episode_key = candidate_inventory_episode_key(item, inventory_show)
+            if not episode_key:
+                if source_episode_key and _episode_numbering_info(inventory_show) is not None:
+                    notes.append({"subject_id": subject_id,
+                                    "episode_key": source_episode_key,
+                                    "reason": "episode_numbering_unmapped_or_ambiguous"})
+                continue
+            if episode_key not in missing or episode_key in in_picked_batch:
+                continue
+            if not is_single_episode_candidate(item.get("title") or ""):
+                continue
+            if not item_matches_subject_partition(row, item.get("title") or "", related):
+                continue
+            guid = str(item.get("guid") or "")
+            torrent_url = item.get("torrent_url") or item.get("link") or item.get("url")
+            prior_attempt = state["cloud_tasks"].get(guid) if guid else None
+            if not guid or not torrent_url:
+                continue
+            if isinstance(prior_attempt, dict) and prior_attempt.get("status") not in {"failed", "rejected", "quota_rejected"}:
+                continue
+            if (subject_id, episode_key) in inventory_present or has_active_episode_task(state, subject_id, episode_key):
+                notes.append({"subject_id": subject_id, "episode_key": episode_key,
+                                "reason": "present_or_task_already_active"})
+                continue
+            singles[guid] = (episode_key, item, str(torrent_url), guid, False, [episode_key])
+        # Limit what is really missing. Limiting the raw feed first left older
+        # gaps unfilled whenever the newest episode was already present.
+        limited = apply_episode_limit(
+            [entry[1] for entry in singles.values()], cfg, row, int(row.get("collection_type") or row.get("type") or 0))
+        eligible.extend(singles[str(item.get("guid") or "")] for item in limited)
+        return eligible, notes, batch_missing
 
     if not dry_run:
         write_progress("running", 0, len(collections), 0, run_budget, "", enabled=True,
@@ -2276,6 +2590,8 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
         if download_subject_ids and subject_id not in download_subject_ids:
             continue
         if subject_id in ignored_subject_ids and not selected_guids:
+            continue
+        if subject_id in waiting_for_bangumi:
             continue
         if max_subjects > 0 and len(processed_subjects) >= max_subjects and subject_id not in processed_subjects:
             continue
@@ -2319,9 +2635,12 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
             best = validate_cached_mikan_mapping(row, str(cached_id or ""), cached_title)
             # Old ID-only and incompatible mappings are re-searched under the same
             # exact title, season, and format checks as new candidate selection.
-            if not best or not best.get("title"):
+            if ((not best or not best.get("title")) and not download_subject_ids
+                    and tried_within(state["mikan_misses"], subject_id, 6 * 3600)):
+                best = None
+            elif not best or not best.get("title"):
                 try:
-                    candidates = mikan.search_bangumi([subject.get("name_cn") or "", subject.get("name") or ""])
+                    candidates = mikan.search_bangumi(mikan_search_words(subject))
                 except Exception as exc:
                     logger.warning("Mikan search failed for subject %s (%s)", subject_id, type(exc).__name__)
                     unresolved.append({"subject_id": subject_id, "title": display,
@@ -2332,19 +2651,19 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
                         break
                     continue
                 best = mikan.choose_best_bangumi(row, candidates)
+                state["mikan_misses"][subject_id] = None if best else now()
                 if best and best.get("bangumi_id"):
                     state["subject_to_mikan"][subject_id] = str(best["bangumi_id"])
                     state["subject_to_mikan_title"][subject_id] = str(best.get("title") or "")
                     if not dry_run:
                         write_json(state_path, state)
-        if not selected_search and (not best or not best.get("bangumi_id")):
-            unresolved.append({"subject_id": subject_id, "title": display,
-                               "reason": "mikan_match_not_confident"})
-            continue
+        no_entry = "mikan_match_not_confident"
+        if not best or not best.get("bangumi_id"):
+            best = None
 
         try:
-            rss_items = (mikan.search_rss_items(selected_search) if selected_search
-                         else mikan.fetch_rss_items(str(best["bangumi_id"])))
+            rss_items = (search_by_hand(sites or Sites(cfg, only_mikan=True), state, subject_id, selected_search)
+                         if selected_search else mikan.fetch_rss_items(str(best["bangumi_id"])) if best else [])
         except Exception as exc:
             logger.warning("Mikan feed failed for subject %s (%s)", subject_id, type(exc).__name__)
             unresolved.append({"subject_id": subject_id, "title": display, "reason": "mikan_request_failed"})
@@ -2355,114 +2674,72 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
             continue
         mikan_failures = 0
         dedup_stats["rss_items"] += len(rss_items)
-        rss_items = [item for item in rss_items
-                     if (str(item.get("guid") or "") in selected_guids if selected_guids
-                         else str(item.get("guid") or "") not in state["unusable_sources"])]
-        locked_subgroup = None if selected_guids else state["subject_subgroups"].get(subject_id)
-        chosen = pick_best_per_episode(rss_items, filters, locked_subgroup=locked_subgroup)
-        related = [other for other in collections if other is not row]
-        eligible = []
-        batch_missing = {
-            key: episode for key, episode in missing.items()
-            if not has_active_episode_task(state, subject_id, key)
-        }
-        if not selected_guids:
-            batch_missing = limit_batch_missing_episodes(batch_missing, row, cfg)
-        batch_candidates = []
-        if max_batch_episode_span >= 2:
-            if _has_nonidentity_episode_numbering(inventory_show):
-                has_batch_source = any(
-                    (span := extract_episode_span(str(item.get("title") or "")))
-                    and span[0] != span[1]
-                    and score_item(str(item.get("title") or ""), filters,
-                                   locked_subgroup=locked_subgroup)[0]
-                    and item_matches_subject_partition(row, str(item.get("title") or ""), related)
-                    for item in rss_items
-                )
-                if has_batch_source:
-                    skipped.append({"subject_id": subject_id, "episode_key": "BATCH",
-                                    "reason": "batch_episode_numbering_translation_unsupported"})
-            elif selected_guids:
-                batch_candidates = choose_picked_batches(
-                    rss_items, filters, batch_missing, inventory_show, row, related,
-                    max_episode_count=max_batch_episode_span,
-                )
-            else:
-                batch_candidate = choose_exact_batch_candidate(
-                    rss_items, filters, batch_missing, inventory_show, row, related,
-                    locked_subgroup=locked_subgroup,
-                    max_episode_count=max_batch_episode_span,
-                )
-                batch_candidates = [batch_candidate] if batch_candidate else []
-        in_picked_batch = set()
-        for batch_candidate in batch_candidates:
-            guid = str(batch_candidate.get("guid") or "")
-            torrent_url = batch_candidate.get("torrent_url") or batch_candidate.get("link") or batch_candidate.get("url")
-            prior_attempt = state["cloud_tasks"].get(guid) if guid else None
-            if (guid and torrent_url
-                    and not (isinstance(prior_attempt, dict)
-                             and prior_attempt.get("status") not in {"failed", "rejected", "quota_rejected"})):
-                batch_keys = list(batch_candidate.get("batch_episode_keys") or [])
-                eligible.append((f"BATCH-{batch_keys[0]}-{batch_keys[-1]}", batch_candidate,
-                                 str(torrent_url), guid, True, batch_keys))
-                if selected_guids:
-                    in_picked_batch.update(batch_keys)
-            else:
-                skipped.append({"subject_id": subject_id, "episode_key": "BATCH",
-                                "reason": "batch_source_already_attempted_or_incomplete"})
-        singles: Dict[str, tuple] = {}
-        for item in chosen:
-            source_episode_key = inventory_episode_key(item)
-            episode_key = candidate_inventory_episode_key(item, inventory_show)
-            if not episode_key:
-                if source_episode_key and _episode_numbering_info(inventory_show) is not None:
-                    skipped.append({"subject_id": subject_id,
-                                    "episode_key": source_episode_key,
-                                    "reason": "episode_numbering_unmapped_or_ambiguous"})
-                continue
-            if episode_key not in missing or episode_key in in_picked_batch:
-                continue
-            if not is_single_episode_candidate(item.get("title") or ""):
-                continue
-            if not item_matches_subject_partition(row, item.get("title") or "", related):
-                continue
-            guid = str(item.get("guid") or "")
-            torrent_url = item.get("torrent_url") or item.get("link") or item.get("url")
-            prior_attempt = state["cloud_tasks"].get(guid) if guid else None
-            if not guid or not torrent_url:
-                continue
-            if isinstance(prior_attempt, dict) and prior_attempt.get("status") not in {"failed", "rejected", "quota_rejected"}:
-                continue
-            if (subject_id, episode_key) in inventory_present or has_active_episode_task(state, subject_id, episode_key):
-                skipped.append({"subject_id": subject_id, "episode_key": episode_key,
-                                "reason": "present_or_task_already_active"})
-                continue
-            singles[guid] = (episode_key, item, str(torrent_url), guid, False, [episode_key])
-        # Limit what is really missing. Limiting the raw feed first left older
-        # gaps unfilled whenever the newest episode was already present.
-        limited = apply_episode_limit([entry[1] for entry in singles.values()], cfg, row, collection_type)
-        eligible.extend(singles[str(item.get("guid") or "")] for item in limited)
-        dedup_stats["eligible_missing_episodes"] += sum(len(row[5]) for row in eligible)
+        eligible, notes, batch_missing = eligible_releases(row, subject_id, inventory_show, missing, rss_items)
+        searched = False
+        if sites and not selected_guids:
+            offered = {key for entry in eligible for key in entry[5]}
+            gaps = [key for key in batch_missing if key not in offered]
+            airing = is_subject_airing(row, cfg)
+            # The usual group is given its time while a show airs.
+            if (gaps and not (airing and best) and site_searches_left > 0
+                    # Asked for this very show: look now.
+                    and (download_subject_ids or not tried_within(
+                        state["site_searches"], subject_id, (6 if airing else 24) * 3600))):
+                site_searches_left -= 1
+                more, problem = releases_from_sites(sites, bangumi, state, subject_id, subject, filters)
+                if problem == "unreachable":
+                    site_searches_left = 0
+                else:
+                    searched = True
+                    state["site_searches"][subject_id] = now()
+                if problem == "same_title_exists" and not best:
+                    no_entry = problem
+                known = {item["title"] for item in rss_items}
+                more = [item for item in more if item["title"] not in known]
+                dedup_stats["site_items"] += len(more)
+                if more:
+                    rss_items = rss_items + more
+                    eligible, notes, batch_missing = eligible_releases(
+                        row, subject_id, inventory_show, missing, rss_items)
+        skipped.extend(notes)
+        # Nothing simplified anywhere: a finished show will not get any either.
+        if (cfg.get("subtitle_fallback") and not selected_guids and not is_subject_airing(row, cfg)
+                and (searched or not sites)):
+            rules = {**filters, "require_keywords_any": [], "exclude_keywords": [
+                word for word in filters.get("exclude_keywords") or [] if word.casefold() not in SUBTITLE_WORDS]}
+            for items in by_subtitle_rank(rss_items, filters, state["unusable_sources"]):
+                offered = {key for entry in eligible for key in entry[5]}
+                left = {key: episode for key, episode in batch_missing.items() if key not in offered}
+                if left and items:
+                    eligible = eligible + eligible_releases(
+                        row, subject_id, inventory_show, left, items, rules, fallback=True)[0]
+        if not best and not selected_search and not eligible and batch_missing:
+            unresolved.append({"subject_id": subject_id, "title": display, "reason": no_entry})
         if not eligible:
             if selected_guids and len(batch_missing) < len(missing):
                 skipped.append({"subject_id": subject_id, "episode_key": "",
                                 "reason": "present_or_task_already_active"})
             continue
+        dedup_stats["eligible_missing_episodes"] += sum(len(entry[5]) for entry in eligible)
         dedup_stats["subjects_processed"] += 1
         processed_subjects.add(subject_id)
 
+        taken = set()       # A batch comes with single releases to use if it fails.
         for episode_key, item, torrent_url, guid, is_batch, episode_keys in eligible:
+            if taken.intersection(episode_keys):
+                continue
             source_episode_key = inventory_episode_key(item)
+            release_title = item.get("shown_title") or item.get("title") or ""
             if len(submitted) >= run_budget or len(planned) >= run_budget:
                 break
             if dry_run:
                 planned.append({"subject_id": subject_id, "collection": collection_label,
                                 "target_dir": f"{category_dir}/{show_dir}",
                                 "episode_key": episode_key, "episode_keys": episode_keys,
-                                "batch": is_batch, "title": item.get("title") or "",
+                                "batch": is_batch, "title": release_title,
                                 "show": display, "guid": guid})
-                if is_batch and not selected_guids:
-                    break
+                if is_batch:
+                    taken.update(episode_keys)
                 continue
             if client is None:
                 raise RuntimeError("GuangYa client is required outside dry-run")
@@ -2488,16 +2765,29 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
                 continue
             if has_active_hash_task(state, remote_tasks, info_hash,
                                     again_if_deleted=bool(download_subject_ids)):
-                # Only an ended task whose file never arrived gives up its place.
-                lost = any(isinstance(task, dict) and task.get("status") == "file_missing"
+                # Only a task whose file never arrived gives up its place.
+                lost = any(isinstance(task, dict) and task.get("status") in {"file_missing", "stalled"}
                            and extract_info_hash(task.get("info_hash")) == extract_info_hash(info_hash)
                            for task in state["cloud_tasks"].values())
                 skip(subject_id, episode_key, "torrent_hash_already_active", guid if lost else "")
                 continue
+            if any(isinstance(task, dict) and task.get("status") == "failed" and other != guid
+                   and other in state["unusable_sources"]
+                   and extract_info_hash(task.get("info_hash")) == extract_info_hash(info_hash)
+                   for other, task in state["cloud_tasks"].items()) and not selected_guids:
+                skip(subject_id, episode_key, "same_torrent_failed", guid)
+                continue
+            separate = has_external_subtitle_files(bt_info)
+            rank = item.get("subtitle_rank")
+            if separate and not rank and not selected_guids:
+                # Its turn comes when nothing with subtitles in the video is left.
+                skip(subject_id, episode_key, "external_subtitles_not_supported", guid)
+                state["site_searches"].pop(subject_id, None)
+                continue
+            if rank in (2, 4) and not separate:
+                skip(subject_id, episode_key, "subtitles_do_not_match_video", guid)
+                continue
             if is_batch:
-                if has_external_subtitle_files(bt_info):
-                    skip(subject_id, episode_key, "external_subtitles_not_supported", guid)
-                    continue
                 indexes = choose_batch_video_file_indexes(bt_info, episode_keys)
                 if not indexes:
                     skip(subject_id, episode_key, "batch_files_do_not_map_exactly_to_missing_episodes", guid)
@@ -2515,9 +2805,6 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
                 if indexes == []:
                     skip(subject_id, episode_key, "ambiguous_multi_file_torrent", guid)
                     continue
-                if has_external_subtitle_files(bt_info):
-                    skip(subject_id, episode_key, "external_subtitles_not_supported", guid)
-                    continue
                 selected = None
                 if indexes:
                     selected = next((sub for sub in bt_info.get("subfiles") or []
@@ -2528,6 +2815,18 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
                     skip(subject_id, episode_key, "resolved_video_extension_missing", guid)
                     continue
                 file_name = f"{episode_key}{suffix}"
+            if separate:
+                subtitles = matching_subtitle_indexes(bt_info, indexes or [])
+                # Several files arrive in a folder under their own names, so the
+                # video has to say which episode it is.
+                named = is_batch or indexes and choose_batch_video_file_indexes(
+                    {"subfiles": [sub for sub in bt_info["subfiles"] if sub.get("fileIndex") == indexes[0]]},
+                    [source_episode_key or episode_key]) == indexes
+                if not subtitles or not named:
+                    skip(subject_id, episode_key, "subtitles_do_not_match_video", guid)
+                    continue
+                indexes = indexes + subtitles
+                file_name = sanitize_component(f"{show_dir} {episode_key}")
             try:
                 category_id = ensure_child_dir(client, root_id, category_dir, children_cache)
                 folder_id = ensure_child_dir(client, category_id, show_dir, children_cache)
@@ -2564,12 +2863,13 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
                 "guid": guid, "subject_id": subject_id, "show": display,
                 "collection": collection_label, "category_dir": category_dir,
                 "episode_key": episode_key, "episode_keys": episode_keys,
-                "batch": is_batch, "source_title": item.get("title") or "",
+                "batch": is_batch, "source_title": release_title,
                 "target_dir": f"{category_dir}/{show_dir}", "target_name": file_name,
                 "folder_id": folder_id, "task_id": None, "status": "submitting",
                 "info_hash": extract_info_hash(info_hash), "file_indexes": indexes or [],
                 "selected_indexes": indexes or [],
                 "quota_reserved": True, "submitted_at": now(),
+                "failures": int((state["cloud_tasks"].get(guid) or {}).get("failures") or 0),
             }
             state["cloud_tasks"][guid] = task_entry
             state["subject_locations"][subject_id] = {
@@ -2584,6 +2884,7 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
                 task_id = (response.get("data") or {}).get("taskId")
             except GuangYaAPIError as exc:
                 task_entry["api_error_code"] = exc.code
+                task_entry["api_error_message"] = exc.detail
                 if exc.code == 354:
                     task_entry.update(status="quota_rejected", quota_reserved=False)
                     quota_exhausted = True
@@ -2596,15 +2897,25 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
                     write_json(state_path, state)
                     break
                 task_entry.update(status="rejected", quota_reserved=False)
-                api_error_count += 1
                 # Do not fan out more writes with bad credentials, while rate
                 # limited, or when everything is being refused.
-                stop = exc.code in (117, 401, 127, 429)
-                if not stop:
-                    mark_source_unusable(state, guid, "task_rejected")
-                write_json(state_path, state)
-                if stop or api_error_count >= MAX_CONSECUTIVE_SERVICE_FAILURES:
+                if exc.code in (117, 401, 127, 429):
+                    api_error_count += 1
                     stop_after_api_error = True
+                    write_json(state_path, state)
+                    break
+                mark_source_unusable(state, guid, "task_rejected")
+                refused.append(guid)
+                refused_count += 1
+                refusal = {"code": exc.code, "message": exc.detail}
+                if len(refused) >= MAX_CONSECUTIVE_SERVICE_FAILURES:
+                    # GuangYa takes no tasks at all right now, which says nothing
+                    # about these releases: the next run may use them.
+                    for refused_guid in refused:
+                        state["unusable_sources"].pop(refused_guid, None)
+                    stop_after_api_error = True
+                write_json(state_path, state)
+                if stop_after_api_error:
                     break
                 continue
             except Exception:
@@ -2624,7 +2935,9 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
             task_entry.update(status="submitted", task_id=str(task_id), quota_reserved=True)
             used_today += 1
             write_json(state_path, state)
-            submitted.append({"subject_id": subject_id, "show": display, "title": item.get("title") or "",
+            taken.update(episode_keys)
+            refused.clear()
+            submitted.append({"subject_id": subject_id, "show": display, "title": release_title,
                               "collection": collection_label,
                               "target_dir": f"{category_dir}/{show_dir}", "target_name": file_name,
                               "episode_key": episode_key, "episode_keys": episode_keys,
@@ -2633,11 +2946,10 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
             if matched_subgroup and not state["subject_subgroups"].get(subject_id):
                 state["subject_subgroups"][subject_id] = matched_subgroup
                 write_json(state_path, state)
-            if is_batch and not selected_guids:
-                break
-        if quota_exhausted or unknown_submission or stop_after_api_error:
-            break
-        if not dry_run and len(submitted) >= run_budget:
+        if (quota_exhausted or unknown_submission or stop_after_api_error
+                or not dry_run and len(submitted) >= run_budget):
+            # What the search found was not all submitted: search again next time.
+            state["site_searches"].pop(subject_id, None)
             break
 
     state["tracked_subjects"] = tracked_subjects
@@ -2647,6 +2959,7 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
     status = ("quota_exhausted" if quota_exhausted else
               "submission_unknown" if unknown_submission else
               "api_error" if api_error_count else
+              "tasks_refused" if refused_count else
               "mikan_unavailable" if mikan_unavailable else "done")
     if not dry_run:
         write_json(state_path, state)
@@ -2661,8 +2974,9 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
         "status": status,
         "submitted_count": len(submitted), "planned_count": len(planned),
         "api_error_count": api_error_count,
+        "refused_count": refused_count, "refusal": refusal,
         "unresolved_count": len(unresolved), "skipped_count": len(skipped),
-        "dry_run": dry_run, "tracked_count": len(collections),
+        "dry_run": dry_run, "tracked_count": len(collections), "collections_read_at": last_known_at,
         "tracked_type_counts": type_counts, "removed_subject_ids": removed_subject_ids,
         "download_collection_types": download_order, "daily_quota_limit": daily_limit,
         "daily_quota_used": used_today, "daily_quota_remaining": max(0, daily_limit - used_today),
@@ -2673,7 +2987,7 @@ def process_collections(cfg: dict, client: Optional[GuangYaClient], dry_run: boo
 
 
 def has_active_episode_task(state: dict, subject_id: str, episode_key: str) -> bool:
-    terminal = TERMINAL_TASK_STATUSES
+    terminal = EPISODE_FREE_STATUSES
     for task in (state.get("cloud_tasks") or {}).values():
         if not isinstance(task, dict) or str(task.get("subject_id") or "") != str(subject_id):
             continue
@@ -2716,13 +3030,17 @@ def main() -> int:
             with single_instance_lock(state_path):
                 summary = process_collections(cfg, client, dry_run=False)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
-        return 1 if summary.get("status") in {"submission_unknown", "api_error", "mikan_unavailable"} else 0
+        nothing_accepted = summary.get("status") == "tasks_refused" and not summary.get("submitted_count")
+        return 1 if nothing_accepted or summary.get("status") in {
+            "submission_unknown", "api_error", "mikan_unavailable"} else 0
     except Exception as exc:
         # Exception text from HTTP libraries can contain signed URLs or headers.
         # RuntimeError text is written by this project and says what to fix.
         detail = str(exc) if isinstance(exc, RuntimeError) else ""
         logger.error("Bangumi to GuangYa sync failed (%s) %s", type(exc).__name__, detail)
-        print(json.dumps({"status": "error", "error_type": type(exc).__name__, "message": detail},
+        issue = getattr(exc, "issue", None)
+        print(json.dumps({"status": "error", "error_type": type(exc).__name__, "message": detail,
+                          "errors": [issue] if isinstance(issue, dict) else []},
                          ensure_ascii=False))
         return 1
 

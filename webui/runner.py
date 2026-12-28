@@ -83,6 +83,7 @@ def explain_failure(stage: str, summary: dict) -> str:
         (r"submission_unknown", "有一个下载任务没收到光鸭的回复，下次会自动核对，不会重复提交"),
         (r"live_source_mismatch", "整理时文件和清单对不上，可能刚被移动过，也可能是 AList 版本太旧、不返回文件编号。没有改动它"),
         (r"api_error", "光鸭接口出错，已停止提交，下次会重试"),
+        (r"tasks_refused", "光鸭暂时不收新的下载任务，下次会重试"),
         (r"pending", "上次有个文件操作结果不明，暂停整理，下次扫描后会自动核对"),
         (r"Jellyfin", "文件已更新，但通知 Jellyfin 失败，检查地址和密钥"),
         (r"http_error|request failed|Connection|Timeout|URLError|offline",
@@ -96,7 +97,7 @@ def explain_failure(stage: str, summary: dict) -> str:
 
 # Why nothing came of the releases someone picked.
 PICK_REASONS = {
-    "external_subtitles_not_supported": "字幕是单独的文件，光鸭下载时会丢掉。换一个内嵌或内封字幕的",
+    "subtitles_do_not_match_video": "字幕是单独的文件，但和视频对不上。换一个资源",
     "batch_files_do_not_map_exactly_to_missing_episodes": "合集里的文件和缺的集对不上。换一个资源",
     "ambiguous_multi_file_torrent": "种子里分不清哪个是这一集。换一个资源",
     "unlabelled_single_source_is_not_one_video": "种子里不止一个视频。换一个资源",
@@ -127,7 +128,10 @@ def describe(stage: str, summary: dict, preview: bool) -> str:
         return f"共 {counts.get('cloud_video_files', 0)} 个视频，缺 {counts.get('missing_episodes', 0)} 集"
     if stage == "download":
         count = summary.get("planned_count" if preview else "submitted_count", 0)
-        return (f"可下载 {count} 项" if preview else f"新提交 {count} 个下载") if count else "没有新的可下载内容"
+        text = (f"可下载 {count} 项" if preview else f"新提交 {count} 个下载") if count else "没有新的可下载内容"
+        if summary.get("refused_count"):
+            text += f"，另有 {summary['refused_count']} 个光鸭没收，下次再试"
+        return text + ("（Bangumi 连不上，用的是上次读到的收藏）" if summary.get("collections_read_at") else "")
     if stage == "wrappers":
         count = summary.get("planned_count" if preview else "done_count", 0)
         return f"{'将' if preview else '已'}处理 {count} 个文件夹" if count else "不需要处理"

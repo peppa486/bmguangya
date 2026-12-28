@@ -232,6 +232,59 @@ class DownloaderResilienceTests(DownloaderFixture):
         self.assertEqual(summary["blocked_sync_actions"][0]["subject_id"], "99")
 
 
+class BangumiOutageTests(DownloaderFixture):
+    """The download step reads Bangumi itself, minutes after the scan did."""
+
+    def outage(self, error=None, *, keep=lambda saved: None, **kwargs):
+        self.build(single_video=True, **kwargs)
+        self.cfg["bangumi"] = {**self.cfg.get("bangumi", {}), "username": "u"}
+        cache = {}
+        inv._remember_collections(cache, "u", dl.BangumiClient({}).get_combined_anime_collections([3]), iso(hours=1))
+        keep(cache["collections"])
+        path = Path(self.state_path + ".cache.json")
+        path.write_text(json.dumps(cache), encoding="utf-8")
+        self.addCleanup(path.unlink)
+        self.cfg["cache"] = {"path": str(path)}
+
+        def down(_client, _types):
+            raise error or TimeoutError("The read operation timed out")
+        patch = mock.patch.object(dl.BangumiClient, "get_combined_anime_collections", down)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @staticmethod
+    def http(status):
+        return urllib.error.HTTPError("https://example.com", status, "x", {}, None)
+
+    def test_downloads_go_on_with_the_collections_of_the_last_scan(self):
+        for error in (None, self.http(503), urllib.error.URLError("down"), ConnectionResetError()):
+            self.outage(error)
+            summary = self.run_sync()
+            self.assertEqual(summary["submitted_count"], 2)
+            self.assertTrue(summary["collections_read_at"])
+
+    def test_old_foreign_or_incomplete_collections_are_not_used(self):
+        for keep in (lambda saved: saved.update(fetched_at=iso(hours=25)), lambda saved: saved.update(username="x"),
+                     lambda saved: saved["data"][0].pop("ep_status")):
+            self.outage(keep=keep)
+            with self.assertRaises(dl.BangumiUnavailable):
+                self.run_sync()
+
+    def test_a_refused_token_is_not_hidden(self):
+        self.outage(self.http(401))
+        with self.assertRaises(dl.BangumiUnavailable) as caught:
+            self.run_sync()
+        self.assertEqual(caught.exception.issue["http_status"], 401)
+
+    def test_no_folder_is_moved_by_a_list_that_may_be_out_of_date(self):
+        self.outage()
+        moves = []
+        with mock.patch.object(dl, "plan_subject_sync_actions", lambda *a, **k: [{"subject_id": "1", "action": "move"}]), \
+                mock.patch.object(dl, "apply_subject_sync_actions", lambda _c, _r, actions, *a, **k: moves.extend(actions) or []):
+            self.assertEqual(self.run_sync()["submitted_count"], 0)
+        self.assertEqual(moves, [])
+
+
 class DownloaderTaskLifecycleTests(DownloaderFixture):
     def task(self, **extra):
         return {"subject_id": "1", "episode_key": "EP01", "episode_keys": ["EP01"],
@@ -253,6 +306,67 @@ class DownloaderTaskLifecycleTests(DownloaderFixture):
             "createTime": (datetime.now(timezone.utc) - timedelta(days=5)).timestamp()}]
         self.assertEqual(self.run_sync()["submitted_count"], 1)
         self.assertEqual(self.saved_state()["cloud_tasks"]["dead"]["status"], "file_missing")
+
+    def open_task(self, hours, *, items, remote_status=1, **state):
+        """EP01 was submitted that long ago and GuangYa still lists it as open."""
+        self.build(missing=(1,), items=items, single_video=True, state={
+            "cloud_tasks": {"slow": self.task(submitted_at=iso(hours=hours))}, **state})
+        self.remote = {"taskId": "old-task", "status": remote_status, "res": "magnet:?xt=urn:btih:" + "c" * 40,
+                       "createTime": (datetime.now(timezone.utc) - timedelta(hours=hours)).timestamp()}
+        self.client.list_all_tasks = lambda: [self.remote]
+
+    def test_a_download_open_for_a_day_gives_another_release_its_turn_once(self):
+        for remote_status in (1, 5):
+            self.open_task(25, items=[rss(1, guid="slow"), rss(1, guid="other")], remote_status=remote_status)
+            self.assertEqual([row["episode_key"] for row in self.run_sync()["submitted"]], ["EP01"])
+            tasks = self.saved_state()["cloud_tasks"]
+            self.assertEqual((tasks["slow"]["status"], tasks["other"]["status"]), ("stalled", "submitted"))
+            self.assertEqual(self.run_sync()["submitted_count"], 0)
+
+    def test_a_download_open_for_less_than_a_day_is_waited_for(self):
+        self.open_task(23, items=[rss(1, guid="slow"), rss(1, guid="other")])
+        self.assertEqual(self.run_sync()["submitted_count"], 0)
+        self.assertEqual(self.saved_state()["cloud_tasks"]["slow"]["status"], "submitted")
+
+    def test_a_stalled_torrent_is_not_submitted_again_and_lets_later_ones_through(self):
+        self.open_task(25, items=[rss(1, guid="slow"), rss(1, guid="same-torrent")])
+        resolve = self.client.resolve_torrent
+        self.client.resolve_torrent = lambda url: {"data": {"btResInfo": {
+            "infoHash": "c" * 40, "subfiles": [{"fileIndex": 0, "fileName": "a.mkv"}]}}}
+        self.assertEqual(self.run_sync()["submitted_count"], 0)
+        self.assertIn("same-torrent", self.saved_state()["unusable_sources"])
+        self.client.resolve_torrent = resolve
+        self.assertEqual(self.run_sync()["submitted_count"], 0)
+
+    def test_a_stalled_download_that_finishes_or_fails_later_is_followed(self):
+        for remote_status, expected in ((2, "remote_finished_waiting_for_file"), (3, "failed")):
+            self.open_task(25, items=[rss(1, guid="slow")])
+            self.run_sync()
+            self.remote["status"] = remote_status
+            self.run_sync()
+            self.assertEqual(self.saved_state()["cloud_tasks"]["slow"]["status"], expected)
+
+    def test_another_group_steps_in_only_where_the_usual_one_failed(self):
+        def release(group, number):
+            return rss(number, guid=f"{group}-{number}", title=f"[{group}] 测试番 [{number:02d}] [简中][1080p]")
+        filters = {"preferred_subgroups": ["甲组", "乙组"]}
+        usual, other = [release("甲组", 1), release("甲组", 2)], [release("乙组", n) for n in (1, 2, 3)]
+
+        def picked(unusable):
+            left = [row for row in usual if row not in unusable] + other
+            return {row["guid"] for row in dl.pick_with_replacements(left, unusable, filters, "甲组")}
+        self.assertEqual(picked([]), {"甲组-1", "甲组-2"})
+        # EP03 is not out from the usual group yet, so it still waits for it.
+        self.assertEqual(picked(usual[:1]), {"乙组-1", "甲组-2"})
+
+    def test_a_stalled_download_is_replaced_by_another_group(self):
+        self.open_task(25, subject_subgroups={"1": "甲组"}, items=[
+            rss(1, guid="slow", title="[甲组] 测试番 [01] [简中][1080p]"),
+            rss(2, title="[甲组] 测试番 [02] [简中][1080p]"),
+            rss(1, guid="other", title="[乙组] 测试番 [01] [简中][1080p]")])
+        self.cfg["filters"] = {"preferred_subgroups": ["甲组", "乙组"]}
+        self.assertEqual(self.run_sync()["submitted_count"], 1)
+        self.assertIn("other", self.saved_state()["cloud_tasks"])
 
     def test_recently_finished_task_still_blocks_a_duplicate(self):
         self.build(missing=(1,), items=[rss(1)], single_video=True,
@@ -472,10 +586,11 @@ class InventoryResilienceTests(unittest.TestCase):
         self.assertEqual(self.run_with(self.outage(status=401)[0], cache=self.saved_collections())[0], 2)
 
     def test_a_successful_scan_saves_the_collections(self):
-        cache = {}
-        inv._remember_collections(cache, "u", [{**inv_base.standard_subject("9", "旧番"), "comment": "private"}], iso(hours=0))
+        cache, row = {}, inv_base.standard_subject("9", "旧番")
+        inv._remember_collections(cache, "u", [{**row, "comment": "private"}], iso(hours=0))
         rows, saved = inv._collections_or_last_known(self.outage()[0], cache, "u")
-        self.assertEqual(rows, [inv_base.standard_subject("9", "旧番")])
+        self.assertEqual({**rows[0], **row, "subject": {**rows[0]["subject"], **row["subject"]}}, rows[0])
+        self.assertNotIn("comment", rows[0])
         self.assertIsNotNone(saved)
 
     def test_http_status_is_kept_on_the_error(self):
